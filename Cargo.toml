@@ -1,0 +1,18 @@
+[package]
+name = "brisa"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal ligera al estilo Warp: bloques, autocompletado y sugerencias. Cero dependencias."
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(brisa_check_win)'] }

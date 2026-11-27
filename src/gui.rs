@@ -1,0 +1,881 @@
+//! Ventana propia de brisa en Windows (Win32 + GDI, sin dependencias).
+//! Reutiliza el editor, el historial, el completado y el resaltado de `App`;
+//! cada comando se ejecuta con su salida capturada y se dibuja como un bloque.
+
+use super::{fmt_code, fmt_dur, git_branch, pretty_dir, shell_command, shell_kind, shell_path};
+use super::{App, Builtin, Glyphs, Key, MenuKind, Shell};
+use std::ffi::c_void;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+// ───────────────────────── FFI Win32 ─────────────────────────
+
+type H = *mut c_void;
+type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct WndClassExW {
+    size: u32,
+    style: u32,
+    proc_: Option<WndProc>,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: H,
+    icon: H,
+    cursor: H,
+    background: H,
+    menu_name: *const u16,
+    class_name: *const u16,
+    icon_sm: H,
+}
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+struct Msg {
+    hwnd: H,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+    private: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+#[repr(C)]
+struct PaintStruct {
+    hdc: H,
+    erase: i32,
+    rc: Rect,
+    restore: i32,
+    inc_update: i32,
+    reserved: [u8; 32],
+}
+#[repr(C)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(c: *const WndClassExW) -> u16;
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: H, menu: H, inst: H, param: *mut c_void) -> H;
+    fn DefWindowProcW(h: H, m: u32, w: usize, l: isize) -> isize;
+    fn GetMessageW(m: *mut Msg, h: H, a: u32, b: u32) -> i32;
+    fn TranslateMessage(m: *const Msg) -> i32;
+    fn DispatchMessageW(m: *const Msg) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn PostMessageW(h: H, m: u32, w: usize, l: isize) -> i32;
+    fn InvalidateRect(h: H, r: *const Rect, erase: i32) -> i32;
+    fn BeginPaint(h: H, p: *mut PaintStruct) -> H;
+    fn EndPaint(h: H, p: *const PaintStruct) -> i32;
+    fn GetClientRect(h: H, r: *mut Rect) -> i32;
+    fn LoadCursorW(inst: H, name: *const u16) -> H;
+    fn LoadIconW(inst: H, name: *const u16) -> H;
+    fn GetKeyState(vk: i32) -> i16;
+    fn SetProcessDPIAware() -> i32;
+    fn FillRect(dc: H, r: *const Rect, brush: H) -> i32;
+    fn GetDC(h: H) -> H;
+    fn ReleaseDC(h: H, dc: H) -> i32;
+    fn OpenClipboard(h: H) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(fmt: u32) -> H;
+    fn SetClipboardData(fmt: u32, mem: H) -> H;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, outp: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> H;
+    fn SelectObject(dc: H, o: H) -> H;
+    fn DeleteObject(o: H) -> i32;
+    fn SetTextColor(dc: H, c: u32) -> u32;
+    fn SetBkMode(dc: H, mode: i32) -> i32;
+    fn TextOutW(dc: H, x: i32, y: i32, s: *const u16, n: i32) -> i32;
+    fn GetTextExtentPoint32W(dc: H, s: *const u16, n: i32, sz: *mut Size) -> i32;
+    fn CreateSolidBrush(c: u32) -> H;
+    fn CreateCompatibleDC(dc: H) -> H;
+    fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
+    fn BitBlt(dst: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, rop: u32) -> i32;
+    fn DeleteDC(dc: H) -> i32;
+    fn GetDeviceCaps(dc: H, idx: i32) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> H;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> H;
+    fn GlobalLock(h: H) -> *mut c_void;
+    fn GlobalUnlock(h: H) -> i32;
+}
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(h: H, attr: u32, val: *const c_void, size: u32) -> i32;
+}
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_CLOSE: u32 = 0x0010;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_APP: u32 = 0x8000;
+const CF_UNICODETEXT: u32 = 13;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+fn key_down(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+// ───────────────────────── Tema ─────────────────────────
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+const BG: u32 = rgb(22, 22, 30);
+const BLOCK_BG: u32 = rgb(34, 34, 48);
+const FG: u32 = rgb(222, 222, 232);
+const C_GRAY: u32 = rgb(110, 112, 135);
+const C_GREEN: u32 = rgb(120, 214, 140);
+const C_RED: u32 = rgb(242, 102, 112);
+const C_YELLOW: u32 = rgb(232, 200, 110);
+const C_BLUE: u32 = rgb(112, 162, 252);
+const C_MAGENTA: u32 = rgb(200, 140, 252);
+const C_CYAN: u32 = rgb(100, 212, 222);
+const FONT_PT: i32 = 15;
+
+/// Traduce los colores ANSI que usa `App::colors()` a colores de la ventana.
+fn ansi(c: &str) -> u32 {
+    match c {
+        super::GREEN => C_GREEN,
+        super::RED => C_RED,
+        super::YELLOW => C_YELLOW,
+        super::BLUE => C_BLUE,
+        super::MAGENTA => C_MAGENTA,
+        super::CYAN => C_CYAN,
+        super::GRAY => C_GRAY,
+        _ => FG,
+    }
+}
+
+// ───────────────────────── Estado ─────────────────────────
+
+struct Block {
+    id: u64,
+    dir: String,
+    branch: Option<String>,
+    time: String,
+    cmd: Vec<(char, &'static str)>,
+    lines: Vec<String>,
+    code: Option<i32>,
+    note: Option<String>,
+    start: Instant,
+    dur: Duration,
+}
+
+struct State {
+    app: App,
+    blocks: Vec<Block>,
+    next_id: u64,
+    running: Option<u32>, // PID del comando en curso
+    hwnd: isize,
+    font: isize,
+    cw: i32,
+    chh: i32,
+    pad: i32,
+    scroll: usize, // filas desde abajo
+    surrogate: Option<u16>,
+}
+
+impl State {
+    fn block(&mut self, id: u64) -> Option<&mut Block> {
+        self.blocks.iter_mut().find(|b| b.id == id)
+    }
+    fn refresh_ctx(&mut self) {
+        self.app.ctx_dir = pretty_dir();
+        self.app.ctx_branch = git_branch();
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn notify(hwnd: isize) {
+    if !DIRTY.swap(true, Ordering::AcqRel) {
+        unsafe { PostMessageW(hwnd as H, WM_APP, 0, 0) };
+    }
+}
+
+// ───────────────────────── Ejecución ─────────────────────────
+
+fn gui_command(line: &str) -> Command {
+    // Sin consola, los programas escriben en la página de códigos OEM: forzamos UTF-8.
+    let wrapped = match shell_kind(&shell_path()) {
+        Shell::Cmd => format!("chcp 65001>nul & {}", line),
+        Shell::Pwsh => format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {}", line),
+        Shell::Posix => line.to_string(),
+    };
+    let (mut c, _) = shell_command(&wrapped);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW); // que no aparezca una consola negra
+    }
+    c
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while let Some(&n) = it.peek() {
+                    it.next();
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' && c != '\n' {
+            o.push(if c == '\t' { ' ' } else { c });
+        }
+    }
+    o
+}
+
+/// Añade o reescribe la última línea del bloque.
+fn commit(id: u64, bytes: &[u8], fresh: &mut bool) {
+    let line = strip_ansi(&String::from_utf8_lossy(bytes));
+    if let Some(st) = STATE.lock().unwrap().as_mut() {
+        if let Some(b) = st.block(id) {
+            match b.lines.last_mut() {
+                Some(l) if !*fresh => *l = line,
+                _ => b.lines.push(line),
+            }
+        }
+    }
+    *fresh = false;
+}
+
+/// Lee la salida en vivo. `\r` (barras de progreso) reescribe la línea actual.
+fn pump(mut r: impl Read, id: u64, hwnd: isize) {
+    let mut buf = [0u8; 4096];
+    let mut cur: Vec<u8> = Vec::new();
+    let mut fresh = true; // la línea en curso aún no está en el bloque
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &byte in &buf[..n] {
+            match byte {
+                b'\n' => {
+                    if fresh || !cur.is_empty() {
+                        commit(id, &cur, &mut fresh);
+                    }
+                    cur.clear();
+                    fresh = true;
+                }
+                b'\r' => {
+                    if !cur.is_empty() {
+                        commit(id, &cur, &mut fresh);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(byte),
+            }
+        }
+        if !cur.is_empty() {
+            commit(id, &cur, &mut fresh); // muestra también líneas a medias
+        }
+        notify(hwnd);
+    }
+}
+
+fn start(st: &mut State, line: &str, id: u64) {
+    let hwnd = st.hwnd;
+    let mut child = match gui_command(line).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(b) = st.block(id) {
+                b.code = Some(127);
+                b.note = Some(format!("no se pudo ejecutar: {}", e));
+            }
+            return;
+        }
+    };
+    st.running = Some(child.id());
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(e) = err {
+            std::thread::spawn(move || pump(e, id, hwnd));
+        }
+        if let Some(o) = out {
+            std::thread::spawn(move || pump(o, id, hwnd));
+        }
+        // Esperamos al proceso, no a las tuberías: algún subproceso en segundo
+        // plano podría dejarlas abiertas y el bloque no terminaría nunca.
+        let (code, note) = match child.wait() {
+            Ok(s) => super::sys::status(s),
+            Err(e) => (1, Some(e.to_string())),
+        };
+        std::thread::sleep(Duration::from_millis(150)); // deja llegar la última salida
+        if let Some(st) = STATE.lock().unwrap().as_mut() {
+            st.running = None;
+            st.app.last_ok = code == 0;
+            if let Some(b) = st.block(id) {
+                b.code = Some(code);
+                b.note = note;
+                b.dur = b.start.elapsed();
+            }
+            st.refresh_ctx();
+        }
+        notify(hwnd);
+    });
+}
+
+fn kill_running(st: &State) {
+    if let Some(pid) = st.running {
+        // /T mata también a los procesos hijos (cmd → ping, etc.)
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = c.spawn();
+    }
+}
+
+fn submit(st: &mut State) {
+    if st.running.is_some() {
+        return; // un comando cada vez
+    }
+    let app = &mut st.app;
+    let line: String = app.buf.iter().collect();
+    let trimmed = line.trim().to_string();
+    let cmd: Vec<(char, &'static str)> = app.buf.iter().cloned().zip(app.colors()).collect();
+    app.buf.clear();
+    app.cur = 0;
+    app.scroll = 0;
+    app.hist_idx = None;
+    app.menu = None;
+    if trimmed.is_empty() {
+        return;
+    }
+    app.push_hist(&trimmed);
+
+    let id = st.next_id;
+    st.next_id += 1;
+    let mut b = Block {
+        id,
+        dir: st.app.ctx_dir.clone(),
+        branch: st.app.ctx_branch.clone(),
+        time: super::sys::clock(),
+        cmd,
+        lines: Vec::new(),
+        code: None,
+        note: None,
+        start: Instant::now(),
+        dur: Duration::ZERO,
+    };
+    match st.app.run_builtin(&trimmed) {
+        Some(Builtin::Exit) => unsafe {
+            PostMessageW(st.hwnd as H, WM_CLOSE, 0, 0);
+        },
+        Some(Builtin::Clear) => st.blocks.clear(),
+        Some(Builtin::Done(code, note, text)) => {
+            b.lines = text.lines().map(String::from).collect();
+            b.code = Some(code);
+            b.note = note;
+            b.dur = b.start.elapsed();
+            st.app.last_ok = code == 0;
+            st.blocks.push(b);
+            st.refresh_ctx();
+        }
+        None => {
+            st.blocks.push(b);
+            start(st, &trimmed, id);
+        }
+    }
+}
+
+// ───────────────────────── Portapapeles ─────────────────────────
+
+fn paste(st: &mut State) {
+    let hwnd = st.hwnd as H;
+    let mut text = String::new();
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                text = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => {
+                st.app.handle(Key::Char(' '));
+            }
+            c if !c.is_control() => {
+                st.app.handle(Key::Char(c));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ctrl+Shift+C: copia la salida del último bloque.
+fn copy_last_output(st: &State) {
+    let Some(b) = st.blocks.last() else { return };
+    let text = b.lines.join("\r\n");
+    let w = wide(&text);
+    unsafe {
+        if OpenClipboard(st.hwnd as H) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let mem = GlobalAlloc(0x0002, w.len() * 2); // GMEM_MOVEABLE
+        if !mem.is_null() {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(mem);
+                SetClipboardData(CF_UNICODETEXT, mem);
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+// ───────────────────────── Dibujo ─────────────────────────
+
+struct Row {
+    spans: Vec<(String, u32)>,
+    bg: Option<u32>,
+}
+
+fn row(spans: Vec<(String, u32)>, bg: Option<u32>) -> Row {
+    Row { spans, bg }
+}
+
+fn colored(chars: &[(char, &'static str)]) -> Vec<(String, u32)> {
+    let mut v: Vec<(String, u32)> = Vec::new();
+    for &(ch, c) in chars {
+        let col = ansi(c);
+        match v.last_mut() {
+            Some((s, last)) if *last == col => s.push(ch),
+            _ => v.push((ch.to_string(), col)),
+        }
+    }
+    v
+}
+
+fn context_spans(dir: &str, branch: &Option<String>) -> Vec<(String, u32)> {
+    let mut v = vec![(format!(" {}", dir), C_BLUE)];
+    if let Some(b) = branch {
+        v.push((format!("  ({})", b), C_MAGENTA));
+    }
+    v
+}
+
+/// Construye todas las filas visibles y devuelve también la posición del cursor.
+fn build_rows(st: &State, cols: usize) -> (Vec<Row>, usize, usize) {
+    let g = &st.app.g;
+    let mut rows = Vec::new();
+    for b in &st.blocks {
+        let mut head = context_spans(&b.dir, &b.branch);
+        head.push((format!("   {}", b.time), C_GRAY));
+        rows.push(row(head, Some(BLOCK_BG)));
+        let mut cmd = vec![(format!(" {} ", g.prompt), C_MAGENTA)];
+        cmd.extend(colored(&b.cmd));
+        rows.push(row(cmd, Some(BLOCK_BG)));
+        for l in &b.lines {
+            let chars: Vec<char> = l.chars().collect();
+            if chars.is_empty() {
+                rows.push(row(vec![], None));
+            }
+            for chunk in chars.chunks(cols.saturating_sub(2).max(1)) {
+                rows.push(row(vec![(format!(" {}", chunk.iter().collect::<String>()), FG)], None));
+            }
+        }
+        if let Some(n) = &b.note {
+            rows.push(row(vec![(format!(" {}", n), C_RED)], None));
+        }
+        rows.push(row(
+            match b.code {
+                None => vec![(" ● ejecutando…  (Ctrl+C para detener)".into(), C_GRAY)],
+                Some(0) => vec![(format!(" {}", g.ok), C_GREEN), (format!(" {}", fmt_dur(b.dur)), C_GRAY)],
+                Some(c) => vec![
+                    (format!(" {} {}", g.err, fmt_code(c)), C_RED),
+                    (format!(" · {}", fmt_dur(b.dur)), C_GRAY),
+                ],
+            },
+            None,
+        ));
+        rows.push(row(vec![], None));
+    }
+
+    // Mientras corre un comando no hay línea de entrada (como en Warp).
+    if st.running.is_some() {
+        return (rows, usize::MAX, 0);
+    }
+
+    // Zona de entrada
+    let app = &st.app;
+    rows.push(row(context_spans(&app.ctx_dir, &app.ctx_branch), None));
+    let pc = if app.last_ok { C_MAGENTA } else { C_RED };
+    let mut input = vec![(format!(" {} ", g.prompt), pc)];
+    let chars: Vec<(char, &'static str)> = app.buf.iter().cloned().zip(app.colors()).collect();
+    input.extend(colored(&chars));
+    if let Some(gh) = app.ghost() {
+        input.push((gh, C_GRAY));
+    }
+    let caret_row = rows.len();
+    let caret_col = 3 + app.cur;
+    rows.push(row(input, None));
+
+    if let Some(m) = &app.menu {
+        let n = m.items.len();
+        if n == 0 {
+            rows.push(row(vec![("   sin coincidencias".into(), C_GRAY)], None));
+        } else {
+            let maxv = 8;
+            let sel = m.sel.unwrap_or(0);
+            let top = if sel >= maxv { sel + 1 - maxv } else { 0 };
+            for i in top..n.min(top + maxv) {
+                if m.sel == Some(i) {
+                    rows.push(row(vec![(format!(" {} {}", g.bar, m.items[i]), C_CYAN)], Some(BLOCK_BG)));
+                } else {
+                    rows.push(row(vec![(format!("   {}", m.items[i]), FG)], None));
+                }
+            }
+            let label = if m.kind == MenuKind::History { "historial" } else { "completar" };
+            rows.push(row(vec![(format!("   {} · {} · ↑↓/Tab · Enter · Esc", label, n), C_GRAY)], None));
+        }
+    }
+    (rows, caret_row, caret_col)
+}
+
+fn paint(st: &mut State, hwnd: H) {
+    unsafe {
+        let mut ps: PaintStruct = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+
+        // Doble búfer para que no parpadee
+        let mdc = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, w, h);
+        let old_bmp = SelectObject(mdc, bmp);
+        let old_font = SelectObject(mdc, st.font as H);
+        let bg = CreateSolidBrush(BG);
+        FillRect(mdc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(mdc, 1); // TRANSPARENT
+
+        let cols = ((w - 2 * st.pad) / st.cw).max(1) as usize;
+        let vis = ((h - 2 * st.pad) / st.chh).max(1) as usize;
+        let (rows, caret_row, caret_col) = build_rows(st, cols);
+        let total = rows.len();
+        st.scroll = st.scroll.min(total.saturating_sub(vis));
+        let first = total.saturating_sub(vis + st.scroll);
+        let block_brush = CreateSolidBrush(BLOCK_BG);
+
+        for (i, r) in rows[first..total.min(first + vis)].iter().enumerate() {
+            let y = st.pad + i as i32 * st.chh;
+            if r.bg.is_some() {
+                let br = Rect { left: st.pad / 2, top: y, right: w - st.pad / 2, bottom: y + st.chh };
+                FillRect(mdc, &br, block_brush);
+            }
+            let mut x = st.pad;
+            for (text, color) in &r.spans {
+                let wtext: Vec<u16> = text.encode_utf16().collect();
+                SetTextColor(mdc, *color);
+                TextOutW(mdc, x, y, wtext.as_ptr(), wtext.len() as i32);
+                x += text.chars().count() as i32 * st.cw;
+            }
+        }
+        DeleteObject(block_brush);
+
+        if caret_row >= first && caret_row < first + vis {
+            let y = st.pad + (caret_row - first) as i32 * st.chh;
+            let x = st.pad + caret_col as i32 * st.cw;
+            let cb = CreateSolidBrush(FG);
+            FillRect(mdc, &Rect { left: x, top: y + 1, right: x + 2, bottom: y + st.chh - 1 }, cb);
+            DeleteObject(cb);
+        }
+
+        BitBlt(dc, 0, 0, w, h, mdc, 0, 0, 0x00CC_0020); // SRCCOPY
+        SelectObject(mdc, old_font);
+        SelectObject(mdc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+// ───────────────────────── Teclado ─────────────────────────
+
+fn on_key(st: &mut State, k: Key) {
+    st.scroll = 0;
+
+    if st.running.is_some() {
+        // Hasta que termine el comando solo se atiende Ctrl+C.
+        if k == Key::Ctrl(b'c') {
+            kill_running(st);
+        }
+        return;
+    }
+
+    match k {
+        Key::Enter => {
+            let menu_sel = st.app.menu.as_ref().map_or(false, |m| m.sel.is_some());
+            if menu_sel {
+                st.app.handle(Key::Enter);
+            } else {
+                submit(st);
+            }
+        }
+        Key::Ctrl(b'c') => {
+            if st.running.is_some() {
+                kill_running(st);
+            } else {
+                st.app.buf.clear();
+                st.app.cur = 0;
+                st.app.menu = None;
+            }
+        }
+        Key::Ctrl(b'l') => st.blocks.clear(),
+        Key::Ctrl(b'v') => paste(st),
+        k => {
+            if !st.app.handle(k) {
+                unsafe { PostMessageW(st.hwnd as H, WM_CLOSE, 0, 0) };
+            }
+        }
+    }
+}
+
+fn char_key(st: &mut State, c: u32) -> Option<Key> {
+    Some(match c {
+        9 => return None, // Tab llega por WM_KEYDOWN (para distinguir Shift+Tab)
+        13 => Key::Enter,
+        8 => Key::Backspace,
+        27 => Key::Esc,
+        127 => Key::AltBackspace,
+        1..=26 => Key::Ctrl(c as u8 + b'a' - 1),
+        0xD800..=0xDBFF => {
+            st.surrogate = Some(c as u16);
+            return None;
+        }
+        0xDC00..=0xDFFF => {
+            let hi = st.surrogate.take()?;
+            Key::Char(char::decode_utf16([hi, c as u16]).next()?.ok()?)
+        }
+        _ => Key::Char(char::from_u32(c)?),
+    })
+}
+
+unsafe extern "system" fn wndproc(hwnd: H, msg: u32, wp: usize, lp: isize) -> isize {
+    // Nunca llamamos a DefWindowProcW con el candado puesto (evita bloqueos).
+    let handled = {
+        let mut guard = STATE.lock().unwrap();
+        match guard.as_mut() {
+            None => false,
+            Some(st) => match msg {
+                WM_PAINT => {
+                    paint(st, hwnd);
+                    true
+                }
+                WM_ERASEBKGND => return 1,
+                WM_SIZE => {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    true
+                }
+                WM_APP => {
+                    DIRTY.store(false, Ordering::Release);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    true
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wp >> 16) as u16 as i16) as i32;
+                    let lines = (delta.abs() / 40).max(1) as usize;
+                    st.scroll = if delta > 0 { st.scroll + lines } else { st.scroll.saturating_sub(lines) };
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    true
+                }
+                WM_KEYDOWN => {
+                    let ctrl = key_down(0x11);
+                    let shift = key_down(0x10);
+                    let k = match wp {
+                        0x25 if ctrl => Some(Key::WordLeft),
+                        0x27 if ctrl => Some(Key::WordRight),
+                        0x25 => Some(Key::Left),
+                        0x27 => Some(Key::Right),
+                        0x26 => Some(Key::Up),
+                        0x28 => Some(Key::Down),
+                        0x24 => Some(Key::Home),
+                        0x23 => Some(Key::End),
+                        0x2E => Some(Key::Delete),
+                        0x09 if shift => Some(Key::BackTab),
+                        0x09 => Some(Key::Tab),
+                        0x21 | 0x22 => {
+                            let page = 10;
+                            st.scroll = if wp == 0x21 { st.scroll + page } else { st.scroll.saturating_sub(page) };
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            None
+                        }
+                        _ => None,
+                    };
+                    match k {
+                        Some(k) => {
+                            on_key(st, k);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            true
+                        }
+                        None => matches!(wp, 0x21 | 0x22),
+                    }
+                }
+                WM_CHAR => {
+                    if wp == 3 && key_down(0x10) {
+                        copy_last_output(st);
+                    } else if let Some(k) = char_key(st, wp as u32) {
+                        on_key(st, k);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    true
+                }
+                _ => false,
+            },
+        }
+    };
+    if handled {
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        if let Some(st) = STATE.lock().unwrap().as_ref() {
+            kill_running(st);
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+// ───────────────────────── Arranque ─────────────────────────
+
+pub fn run() {
+    unsafe {
+        SetProcessDPIAware();
+        let inst = GetModuleHandleW(std::ptr::null());
+        let class = wide("brisa");
+        let wc = WndClassExW {
+            size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0x0001 | 0x0002, // CS_VREDRAW | CS_HREDRAW
+            proc_: Some(wndproc),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: inst,
+            icon: LoadIconW(std::ptr::null_mut(), 32512 as *const u16),
+            cursor: LoadCursorW(std::ptr::null_mut(), 32513 as *const u16), // IDC_IBEAM
+            background: std::ptr::null_mut(),
+            menu_name: std::ptr::null(),
+            class_name: class.as_ptr(),
+            icon_sm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let screen = GetDC(std::ptr::null_mut());
+        let dpi = GetDeviceCaps(screen, 90).max(96); // LOGPIXELSY
+        ReleaseDC(std::ptr::null_mut(), screen);
+        let scale = |v: i32| v * dpi / 96;
+
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("brisa").as_ptr(),
+            0x00CF_0000 | 0x1000_0000, // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+            0x8000_0000u32 as i32,     // CW_USEDEFAULT
+            0x8000_0000u32 as i32,
+            scale(1000),
+            scale(640),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        let dark: i32 = 1; // barra de título oscura (Windows 11 / 10 20H1+)
+        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+
+        let font = CreateFontW(
+            -scale(FONT_PT), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0x01 | 0x30,
+            wide("Cascadia Mono").as_ptr(),
+        );
+        let dc = GetDC(hwnd);
+        let old = SelectObject(dc, font);
+        let mut sz = Size { cx: 8, cy: 16 };
+        let m = wide("M");
+        GetTextExtentPoint32W(dc, m.as_ptr(), 1, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+
+        let mut app = App::new();
+        // Glifos que existen en las fuentes de Windows (Cascadia / Consolas)
+        app.g = Glyphs { prompt: "›", ok: "●", err: "●", rule: "─", bar: "▌" };
+        *STATE.lock().unwrap() = Some(State {
+            app,
+            blocks: Vec::new(),
+            next_id: 0,
+            running: None,
+            hwnd: hwnd as isize,
+            font: font as isize,
+            cw: sz.cx.max(1),
+            chh: sz.cy.max(1) + scale(4),
+            pad: scale(12),
+            scroll: 0,
+            surrogate: None,
+        });
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+
+        let mut msg: Msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DeleteObject(font);
+    }
+}
