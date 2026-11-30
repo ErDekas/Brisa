@@ -1,4 +1,4 @@
-# brisa
+# Brisa
 
 Terminal ligera al estilo Warp para **Windows**, escrita en Rust **sin ninguna dependencia**: solo la librería estándar y llamadas directas a la API de consola de Win32 (`kernel32`). También compila en Linux y macOS.
 
