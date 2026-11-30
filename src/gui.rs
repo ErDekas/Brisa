@@ -158,7 +158,7 @@ const C_YELLOW: u32 = rgb(232, 200, 110);
 const C_BLUE: u32 = rgb(112, 162, 252);
 const C_MAGENTA: u32 = rgb(200, 140, 252);
 const C_CYAN: u32 = rgb(100, 212, 222);
-const FONT_PT: i32 = 15;
+
 
 /// Traduce los colores ANSI que usa `App::colors()` a colores de la ventana.
 fn ansi(c: &str) -> u32 {
@@ -841,9 +841,10 @@ pub fn run() {
         let dark: i32 = 1; // barra de título oscura (Windows 11 / 10 20H1+)
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
 
+        let cfg = super::cfg();
         let font = CreateFontW(
-            -scale(FONT_PT), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0x01 | 0x30,
-            wide("Cascadia Mono").as_ptr(),
+            -scale(cfg.font_size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0x01 | 0x30,
+            wide(&cfg.font).as_ptr(),
         );
         let dc = GetDC(hwnd);
         let old = SelectObject(dc, font);
@@ -856,9 +857,24 @@ pub fn run() {
         let mut app = App::new();
         // Glifos que existen en las fuentes de Windows (Cascadia / Consolas)
         app.g = Glyphs { prompt: "›", ok: "●", err: "●", rule: "─", bar: "▌" };
+        let mut blocks = Vec::new();
+        if !cfg.warnings.is_empty() {
+            blocks.push(Block {
+                id: u64::MAX,
+                dir: app.ctx_dir.clone(),
+                branch: None,
+                time: super::sys::clock(),
+                cmd: "config".chars().map(|c| (c, "")).collect(),
+                lines: cfg.warnings.clone(),
+                code: Some(1),
+                note: Some("Revisa brisa.tml (escribe `config` para abrirlo)".into()),
+                start: Instant::now(),
+                dur: Duration::ZERO,
+            });
+        }
         *STATE.lock().unwrap() = Some(State {
             app,
-            blocks: Vec::new(),
+            blocks,
             next_id: 0,
             running: None,
             hwnd: hwnd as isize,

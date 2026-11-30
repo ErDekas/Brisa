@@ -38,7 +38,7 @@ Ya entregado:
 **Objetivo:** que brisa sea *estable y agradable de usar a diario* antes de añadir funcionalidad nueva.
 
 ### Características
-- [ ] **Archivo de configuración** (`%USERPROFILE%\.brisa\brisa.toml` o `brisa.conf`): tema, fuente, tamaño de fuente, shell por defecto, historial máximo, comportamientos. Sustituye/reduce la dependencia de variables de entorno.
+- [&#x1F5F8;] **Archivo de configuración** (`%USERPROFILE%\.brisa\brisa.toml` o `brisa.conf`): tema, fuente, tamaño de fuente, shell por defecto, historial máximo, comportamientos. Sustituye/reduce la dependencia de variables de entorno.
 - [ ] **Temas integrados**: oscuro (por defecto), claro, y uno inspirado en Warp. Seleccionable desde config y con atajo rápido.
 - [ ] **Manejo robusto de resize**: la GUI y el modo consola deben redibujar bien al cambiar el tamaño de ventana (aunque Windows Terminal ya lo gestiona, la ventana propia de brisa debe aguantar).
 - [ ] **Corrección de bugs del portapapeles** (`Ctrl+Shift+C`/`Ctrl+V`) y de `paste` en GUI.

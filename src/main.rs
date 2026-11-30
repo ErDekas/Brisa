@@ -18,10 +18,19 @@ use std::time::{Duration, Instant};
 const WIN: bool = cfg!(any(windows, brisa_check_win));
 const SEP: char = if WIN { '\\' } else { '/' };
 
+mod config;
 #[cfg(any(windows, brisa_check_win))]
 mod gui;
+
+static CONFIG: std::sync::OnceLock<config::Config> = std::sync::OnceLock::new();
+
+/// Configuración cargada al arrancar (`%USERPROFILE%\.brisa\brisa.toml`).
+fn cfg() -> &'static config::Config {
+    CONFIG.get_or_init(config::load)
+}
 // ───────────────────────── Capa de sistema: Windows ─────────────────────────
 
+#[cfg(any(windows, brisa_check_win))]
 mod sys {
     use std::ffi::c_void;
     use std::process::{Command, ExitStatus};
@@ -383,7 +392,7 @@ const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 const GRAY: &str = "\x1b[90m";
 
-const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history"];
+const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history", "config"];
 const CMD_BUILTINS: &[&str] = &[
     "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
     "endlocal", "erase", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move", "path",
@@ -408,7 +417,7 @@ enum Shell {
 fn shell_path() -> String {
     match env::var("BRISA_SHELL") {
         Ok(s) if !s.is_empty() => s,
-        _ => sys::default_shell(),
+        _ => cfg().shell.clone().unwrap_or_else(sys::default_shell),
     }
 }
 
@@ -842,11 +851,12 @@ impl App {
             .filter(|l| !l.trim().is_empty())
             .map(String::from)
             .collect();
-        if hist.len() > 5000 {
-            hist.drain(..hist.len() - 5000);
+        let max = cfg().history_max;
+        if hist.len() > max {
+            hist.drain(..hist.len() - max);
         }
         let shell = shell_kind(&shell_path());
-        let ascii = env::var("BRISA_ASCII").map_or(false, |v| !v.is_empty() && v != "0");
+        let ascii = cfg().ascii || env::var("BRISA_ASCII").map_or(false, |v| !v.is_empty() && v != "0");
         let g = if ascii {
             Glyphs { prompt: ">", ok: "ok", err: "x", rule: "-", bar: ">" }
         } else {
@@ -923,6 +933,9 @@ impl App {
             "{GRAY}brisa {} · Tab completar · → aceptar sugerencia · Ctrl+R historial · Ctrl+D salir{R}\r\n\r\n",
             env!("CARGO_PKG_VERSION")
         ));
+        for w in &cfg().warnings {
+            out(&format!("{YELLOW}{}{R}\r\n", w));
+        }
         self.raw_mode();
         self.render();
         let mut inb = Vec::with_capacity(4096);
@@ -1076,7 +1089,7 @@ impl App {
     }
 
     fn ghost(&self) -> Option<String> {
-        if self.buf.is_empty() || self.cur != self.buf.len() || self.menu.is_some() {
+        if !cfg().suggestions || self.buf.is_empty() || self.cur != self.buf.len() || self.menu.is_some() {
             return None;
         }
         let q: String = self.buf.iter().collect();
@@ -1611,6 +1624,14 @@ impl App {
                 env::remove_var(w);
             }
             done((0, None))
+        } else if lfirst == "config" && rest.is_empty() {
+            let p = config::ensure_file();
+            let editor = if WIN { "notepad".to_string() } else { env::var("EDITOR").unwrap_or_else(|_| "vi".into()) };
+            let msg = match Command::new(&editor).arg(&p).spawn() {
+                Ok(_) => format!("Abriendo {}\nLos cambios se aplican al reiniciar brisa.\n", p.display()),
+                Err(e) => format!("No se pudo abrir {} con {}: {}\n", p.display(), editor, e),
+            };
+            Some(Builtin::Done(0, None, msg))
         } else if lfirst == "history" && rest.is_empty() {
             let n = self.hist.len();
             let mut o = String::new();
@@ -1699,7 +1720,8 @@ fn main() {
                 "brisa {} — terminal ligera al estilo Warp\n\n\
                  Uso: brisa            sesión interactiva\n\
                  \x20     brisa -c CMD     ejecuta CMD y sale\n\n\
-                 Variables:\n\
+                 Configuración: ~/.brisa/brisa.toml (escribe `config` dentro de brisa)\n\n\
+                 Variables (tienen prioridad sobre el archivo):\n\
                  \x20 BRISA_SHELL   intérprete de los comandos (p. ej. pwsh, powershell, cmd, bash)\n\
                  \x20 BRISA_ASCII=1 usa solo caracteres ASCII (para fuentes sin símbolos)\n\n\
                  Historial: ~/.brisa_history",
