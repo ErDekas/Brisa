@@ -13,6 +13,8 @@ pub struct Config {
     pub history_max: usize,
     pub ascii: bool,
     pub suggestions: bool,
+    /// Índice en `themes::THEMES`.
+    pub themes: usize,
     /// Problemas encontrados al leer el archivo, para mostrarlos al arrancar.
     pub warnings: Vec<String>,
 }
@@ -26,6 +28,7 @@ impl Default for Config {
             history_max: 5000,
             ascii: false,
             suggestions: true,
+            themes: 0,
             warnings: Vec::new(),
         }
     }
@@ -37,6 +40,10 @@ const DEFAULT_FILE: &str = r#"# Configuración de brisa
 # Intérprete de los comandos: "cmd", "pwsh", "powershell" o una ruta,
 # p. ej. 'C:\Program Files\Git\bin\bash.exe' (con comillas simples no hace falta duplicar \).
 # shell = "pwsh"
+
+# Tema de la ventana: "oscuro", "claro" o "warp". También se cambia con Ctrl+Shift+T.
+# o escribiendo `theme claro` en brisa (se guarda aquí automáticamente).
+theme = "oscuro"
 
 # Fuente y tamaño (en puntos) de la ventana de brisa.
 font = "Cascadia Mono"
@@ -107,6 +114,10 @@ fn parse_into(c: &mut Config, text: &str) {
                 Some(b) => c.ascii = b,
                 None => warn("ascii debe ser true o false"),
             },
+            "theme" => match super::theme::find(&string(v)) {
+                Some(i) => c.themes = i,
+                None => warn(&format!("tema desconocido; disponibles: {}", super::theme::names())),
+            },
             "suggestions" => match boolean(v) {
                 Some(b) => c.suggestions = b,
                 None => warn("suggestions debe ser true o false"),
@@ -114,6 +125,31 @@ fn parse_into(c: &mut Config, text: &str) {
             _ => warn(&format!("Clave desconocida `{}`", k)),
         }
     }
+}
+
+/// Cambia (o añade) `clave = "valor"` en el archivo, conservando el resto.
+pub fn set_value(key: &str, value: &str) -> std::io::Result<()> {
+    let p = ensure_file();
+    let text = fs::read_to_string(&p).unwrap_or_default();
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let new_line = format!("{} = \"{}\"", key, value);
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let k = strip_comment(l).split('=').next().unwrap_or("").trim();
+            if !found && k == key {
+                found = true;
+                new_line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(new_line);
+    }
+    fs::write(&p, lines.join(nl) + nl)
 }
 
 /// Quita un comentario `#` que no esté dentro de comillas.
@@ -180,16 +216,16 @@ mod tests {
     #[test]
     fn lee_valores() {
         let c = parse("shell = \"pwsh\"\nfont_size = 18 # grande\nsuggestions = false\n");
-        assert_eq!(c.shell.as.deref(), Some("pwsh"));
+        assert_eq!(c.shell.as_deref(), Some("pwsh"));
         assert_eq!(c.font_size, 18);
-        assert_eq!(c.suggestions);
+        assert!(c.suggestions);
         assert!(c.warnings.is_empty());
     }
 
     #[test]
     fn rutas_de_windows() {
         let c = parse("shell = 'C:\\Program Files\\Git\\bin\\bash.exe'");
-        assert_eq!(c.shell.as_deref(), Some("C:\\Program File\\Git\\bin\\bash.exe"));
+        assert_eq!(c.shell.as_deref(), Some("C:\\Program Files\\Git\\bin\\bash.exe"));
         let c = parse("shell = \"C:\\\\Git\\\\bash.exe\"");
         assert_eq!(c.shell.as_deref(), Some("C:\\Git\\bash.exe"));
     }
@@ -201,6 +237,13 @@ mod tests {
         assert_eq!(c.warnings.len(), 3);
     }
 
+    #[test]
+    fn lee_el_tema() {
+        assert_eq!(parse("theme = \"warp\"").theme, 2);
+        let c = parse("theme = \"rosa\"");
+        assert_eq!(c.theme, 0);
+        assert_eq!(c.warnings.len(), 1);
+    }
     #[test]
     fn archivo_por_defecto_es_valido() {
         assert!(parse(DEFAULT_FILE).warnings.is_empty());

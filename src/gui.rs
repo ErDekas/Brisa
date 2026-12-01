@@ -4,6 +4,7 @@
 
 use super::{fmt_code, fmt_dur, git_branch, pretty_dir, shell_command, shell_kind, shell_path};
 use super::{App, Builtin, Glyphs, Key, MenuKind, Shell};
+use super::theme::{self, current as th};
 use std::ffi::c_void;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -133,6 +134,7 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_APP: u32 = 0x8000;
+const WM_APP_THEME: u32 = 0x8001;
 const CF_UNICODETEXT: u32 = 13;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -143,34 +145,17 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
 }
 
-// ───────────────────────── Tema ─────────────────────────
-
-const fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    r | (g << 8) | (b << 16)
-}
-const BG: u32 = rgb(22, 22, 30);
-const BLOCK_BG: u32 = rgb(34, 34, 48);
-const FG: u32 = rgb(222, 222, 232);
-const C_GRAY: u32 = rgb(110, 112, 135);
-const C_GREEN: u32 = rgb(120, 214, 140);
-const C_RED: u32 = rgb(242, 102, 112);
-const C_YELLOW: u32 = rgb(232, 200, 110);
-const C_BLUE: u32 = rgb(112, 162, 252);
-const C_MAGENTA: u32 = rgb(200, 140, 252);
-const C_CYAN: u32 = rgb(100, 212, 222);
-
-
 /// Traduce los colores ANSI que usa `App::colors()` a colores de la ventana.
 fn ansi(c: &str) -> u32 {
     match c {
-        super::GREEN => C_GREEN,
-        super::RED => C_RED,
-        super::YELLOW => C_YELLOW,
-        super::BLUE => C_BLUE,
-        super::MAGENTA => C_MAGENTA,
-        super::CYAN => C_CYAN,
-        super::GRAY => C_GRAY,
-        _ => FG,
+        super::GREEN => th().green,
+        super::RED => th().red,
+        super::YELLOW => th().yellow,
+        super::BLUE => th().blue,
+        super::MAGENTA => th().magenta,
+        super::CYAN => th().cyan,
+        super::GRAY => th().gray,
+        _ => th().fg,
     }
 }
 
@@ -414,6 +399,7 @@ fn submit(st: &mut State) {
             st.app.last_ok = code == 0;
             st.blocks.push(b);
             st.refresh_ctx();
+            unsafe { PostMessageW(st.hwnd as H, WM_APP_THEME, 0, 0) };
         }
         None => {
             st.blocks.push(b);
@@ -505,9 +491,9 @@ fn colored(chars: &[(char, &'static str)]) -> Vec<(String, u32)> {
 }
 
 fn context_spans(dir: &str, branch: &Option<String>) -> Vec<(String, u32)> {
-    let mut v = vec![(format!(" {}", dir), C_BLUE)];
+    let mut v = vec![(format!(" {}", dir), th().blue)];
     if let Some(b) = branch {
-        v.push((format!("  ({})", b), C_MAGENTA));
+        v.push((format!("  ({})", b), th().magenta));
     }
     v
 }
@@ -518,30 +504,30 @@ fn build_rows(st: &State, cols: usize) -> (Vec<Row>, usize, usize) {
     let mut rows = Vec::new();
     for b in &st.blocks {
         let mut head = context_spans(&b.dir, &b.branch);
-        head.push((format!("   {}", b.time), C_GRAY));
-        rows.push(row(head, Some(BLOCK_BG)));
-        let mut cmd = vec![(format!(" {} ", g.prompt), C_MAGENTA)];
+        head.push((format!("   {}", b.time), th().gray));
+        rows.push(row(head, Some(th().block_bg)));
+        let mut cmd = vec![(format!(" {} ", g.prompt), th().magenta)];
         cmd.extend(colored(&b.cmd));
-        rows.push(row(cmd, Some(BLOCK_BG)));
+        rows.push(row(cmd, Some(th().block_bg)));
         for l in &b.lines {
             let chars: Vec<char> = l.chars().collect();
             if chars.is_empty() {
                 rows.push(row(vec![], None));
             }
             for chunk in chars.chunks(cols.saturating_sub(2).max(1)) {
-                rows.push(row(vec![(format!(" {}", chunk.iter().collect::<String>()), FG)], None));
+                rows.push(row(vec![(format!(" {}", chunk.iter().collect::<String>()), th().fg)], None));
             }
         }
         if let Some(n) = &b.note {
-            rows.push(row(vec![(format!(" {}", n), C_RED)], None));
+            rows.push(row(vec![(format!(" {}", n), th().red)], None));
         }
         rows.push(row(
             match b.code {
-                None => vec![(" ● ejecutando…  (Ctrl+C para detener)".into(), C_GRAY)],
-                Some(0) => vec![(format!(" {}", g.ok), C_GREEN), (format!(" {}", fmt_dur(b.dur)), C_GRAY)],
+                None => vec![(" ● ejecutando…  (Ctrl+C para detener)".into(), th().gray)],
+                Some(0) => vec![(format!(" {}", g.ok), th().green), (format!(" {}", fmt_dur(b.dur)), th().gray)],
                 Some(c) => vec![
-                    (format!(" {} {}", g.err, fmt_code(c)), C_RED),
-                    (format!(" · {}", fmt_dur(b.dur)), C_GRAY),
+                    (format!(" {} {}", g.err, fmt_code(c)), th().red),
+                    (format!(" · {}", fmt_dur(b.dur)), th().gray),
                 ],
             },
             None,
@@ -557,12 +543,12 @@ fn build_rows(st: &State, cols: usize) -> (Vec<Row>, usize, usize) {
     // Zona de entrada
     let app = &st.app;
     rows.push(row(context_spans(&app.ctx_dir, &app.ctx_branch), None));
-    let pc = if app.last_ok { C_MAGENTA } else { C_RED };
+    let pc = if app.last_ok { th().magenta } else { th().red };
     let mut input = vec![(format!(" {} ", g.prompt), pc)];
     let chars: Vec<(char, &'static str)> = app.buf.iter().cloned().zip(app.colors()).collect();
     input.extend(colored(&chars));
     if let Some(gh) = app.ghost() {
-        input.push((gh, C_GRAY));
+        input.push((gh, th().gray));
     }
     let caret_row = rows.len();
     let caret_col = 3 + app.cur;
@@ -571,20 +557,20 @@ fn build_rows(st: &State, cols: usize) -> (Vec<Row>, usize, usize) {
     if let Some(m) = &app.menu {
         let n = m.items.len();
         if n == 0 {
-            rows.push(row(vec![("   sin coincidencias".into(), C_GRAY)], None));
+            rows.push(row(vec![("   sin coincidencias".into(), th().gray)], None));
         } else {
             let maxv = 8;
             let sel = m.sel.unwrap_or(0);
             let top = if sel >= maxv { sel + 1 - maxv } else { 0 };
             for i in top..n.min(top + maxv) {
                 if m.sel == Some(i) {
-                    rows.push(row(vec![(format!(" {} {}", g.bar, m.items[i]), C_CYAN)], Some(BLOCK_BG)));
+                    rows.push(row(vec![(format!(" {} {}", g.bar, m.items[i]), th().cyan)], Some(th().block_bg)));
                 } else {
-                    rows.push(row(vec![(format!("   {}", m.items[i]), FG)], None));
+                    rows.push(row(vec![(format!("   {}", m.items[i]), th().fg)], None));
                 }
             }
             let label = if m.kind == MenuKind::History { "historial" } else { "completar" };
-            rows.push(row(vec![(format!("   {} · {} · ↑↓/Tab · Enter · Esc", label, n), C_GRAY)], None));
+            rows.push(row(vec![(format!("   {} · {} · ↑↓/Tab · Enter · Esc", label, n), th().gray)], None));
         }
     }
     (rows, caret_row, caret_col)
@@ -603,7 +589,7 @@ fn paint(st: &mut State, hwnd: H) {
         let bmp = CreateCompatibleBitmap(dc, w, h);
         let old_bmp = SelectObject(mdc, bmp);
         let old_font = SelectObject(mdc, st.font as H);
-        let bg = CreateSolidBrush(BG);
+        let bg = CreateSolidBrush(th().bg);
         FillRect(mdc, &rc, bg);
         DeleteObject(bg);
         SetBkMode(mdc, 1); // TRANSPARENT
@@ -614,7 +600,7 @@ fn paint(st: &mut State, hwnd: H) {
         let total = rows.len();
         st.scroll = st.scroll.min(total.saturating_sub(vis));
         let first = total.saturating_sub(vis + st.scroll);
-        let block_brush = CreateSolidBrush(BLOCK_BG);
+        let block_brush = CreateSolidBrush(th().block_bg);
 
         for (i, r) in rows[first..total.min(first + vis)].iter().enumerate() {
             let y = st.pad + i as i32 * st.chh;
@@ -635,7 +621,7 @@ fn paint(st: &mut State, hwnd: H) {
         if caret_row >= first && caret_row < first + vis {
             let y = st.pad + (caret_row - first) as i32 * st.chh;
             let x = st.pad + caret_col as i32 * st.cw;
-            let cb = CreateSolidBrush(FG);
+            let cb = CreateSolidBrush(th().fg);
             FillRect(mdc, &Rect { left: x, top: y + 1, right: x + 2, bottom: y + st.chh - 1 }, cb);
             DeleteObject(cb);
         }
@@ -771,7 +757,10 @@ unsafe extern "system" fn wndproc(hwnd: H, msg: u32, wp: usize, lp: isize) -> is
                     }
                 }
                 WM_CHAR => {
-                    if wp == 3 && key_down(0x10) {
+                    if wp == 20 && key_down(0x10) {
+                        cycle_theme(st);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    } else if wp == 3 && key_down(0x10) {
                         copy_last_output(st);
                     } else if let Some(k) = char_key(st, wp as u32) {
                         on_key(st, k);
@@ -786,6 +775,12 @@ unsafe extern "system" fn wndproc(hwnd: H, msg: u32, wp: usize, lp: isize) -> is
     if handled {
         return 0;
     }
+    if msg == WM_APP_THEME {
+        // Fuera del candado: DWM puede enviar mensajes a la ventana.
+        apply_titlebear(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        return 0;
+    }
     if msg == WM_DESTROY {
         if let Some(st) = STATE.lock().unwrap().as_ref() {
             kill_running(st);
@@ -794,6 +789,19 @@ unsafe extern "system" fn wndproc(hwnd: H, msg: u32, wp: usize, lp: isize) -> is
         return 0;
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Barra de título clara u oscura según el tema (Windows 11 / 10 20H1+).
+fn apply_titlebear(hwnd: H) {
+    let dark: i32 = th().dark as i32;
+    unsafe { DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4) };
+}
+
+/// Ctrl+Shift+T: siguiente tema, guardado en brisa.toml.
+fn cycle_theme(st: &State) {
+    let t = theme::next();
+    let _ = super::config::set_value("theme", t.name);
+    unsafe { PostMessageW(st.hwnd as H, WM_APP_THEME, 0, 0) };
 }
 
 // ───────────────────────── Arranque ─────────────────────────
@@ -838,8 +846,8 @@ pub fn run() {
             inst,
             std::ptr::null_mut(),
         );
-        let dark: i32 = 1; // barra de título oscura (Windows 11 / 10 20H1+)
-        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+
+        apply_titlebear(hwnd);
 
         let cfg = super::cfg();
         let font = CreateFontW(

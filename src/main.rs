@@ -19,6 +19,7 @@ const WIN: bool = cfg!(any(windows, brisa_check_win));
 const SEP: char = if WIN { '\\' } else { '/' };
 
 mod config;
+mod theme;
 #[cfg(any(windows, brisa_check_win))]
 mod gui;
 
@@ -392,7 +393,7 @@ const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 const GRAY: &str = "\x1b[90m";
 
-const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history", "config"];
+const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history", "config", "theme", "tema"];
 const CMD_BUILTINS: &[&str] = &[
     "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
     "endlocal", "erase", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move", "path",
@@ -1624,6 +1625,24 @@ impl App {
                 env::remove_var(w);
             }
             done((0, None))
+        } else if lfirst == "theme" || lfirst == "tema" {
+            if rest.is_empty() {
+                let msg = format!(
+                    "Temas: {}\nActual: {}\nUsa `theme <nombre>` o Ctrl+Shift+T para cambiarlo. \n",
+                    theme::names(),
+                    theme::current().name
+                );
+                return Some(Builtin::Done(0, None, msg));
+            }
+            match theme::find(rest) {
+                Some(i) => {
+                    theme::set(i);
+                    let name = theme::current().name;
+                    let note = config::set_value("theme", name).err().map(|e| format!("no se pudo guardar en brisa.toml: {}", e));
+                    Some(Builtin::Done(0, note, format!("Tema: {}\n", name)))
+                }
+                None => Some(Builtin::Done(1, Some(format!("tema desconocido; diponibles: {}", theme::names())), String::new())),
+            }
         } else if lfirst == "config" && rest.is_empty() {
             let p = config::ensure_file();
             let editor = if WIN { "notepad".to_string() } else { env::var("EDITOR").unwrap_or_else(|_| "vi".into()) };
@@ -1731,6 +1750,7 @@ fn main() {
         }
         _ => {}
     }
+    theme::set(cfg().themes);
     #[cfg(any(windows, brisa_check_win))]
     {
         gui::run();
