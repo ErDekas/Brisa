@@ -1,1 +1,1 @@
-C:\Users\pable\Downloads\brisa-windows\brisa\target\release\brisa.exe: C:\Users\pable\Downloads\brisa-windows\brisa\src\config.rs C:\Users\pable\Downloads\brisa-windows\brisa\src\gui.rs C:\Users\pable\Downloads\brisa-windows\brisa\src\main.rs C:\Users\pable\Downloads\brisa-windows\brisa\src\theme.rs
+C:\Users\pable\Documents\brisa\target\release\brisa.exe: C:\Users\pable\Documents\brisa\src\config.rs C:\Users\pable\Documents\brisa\src\gui.rs C:\Users\pable\Documents\brisa\src\layout.rs C:\Users\pable\Documents\brisa\src\main.rs C:\Users\pable\Documents\brisa\src\theme.rs

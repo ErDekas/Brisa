@@ -218,7 +218,7 @@ mod tests {
         let c = parse("shell = \"pwsh\"\nfont_size = 18 # grande\nsuggestions = false\n");
         assert_eq!(c.shell.as_deref(), Some("pwsh"));
         assert_eq!(c.font_size, 18);
-        assert!(c.suggestions);
+        assert!(!c.suggestions);
         assert!(c.warnings.is_empty());
     }
 
@@ -239,9 +239,9 @@ mod tests {
 
     #[test]
     fn lee_el_tema() {
-        assert_eq!(parse("theme = \"warp\"").theme, 2);
+        assert_eq!(parse("theme = \"warp\"").themes, 2);
         let c = parse("theme = \"rosa\"");
-        assert_eq!(c.theme, 0);
+        assert_eq!(c.themes, 0);
         assert_eq!(c.warnings.len(), 1);
     }
     #[test]

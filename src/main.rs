@@ -19,6 +19,7 @@ const WIN: bool = cfg!(any(windows, brisa_check_win));
 const SEP: char = if WIN { '\\' } else { '/' };
 
 mod config;
+mod layout;
 mod theme;
 #[cfg(any(windows, brisa_check_win))]
 mod gui;
@@ -160,6 +161,11 @@ mod sys {
         }
     }
 
+    /// En Windows la ventana propia gestiona el tamaño; aquí no hace falta esperar.
+    pub fn wait_input(_ms: i32) -> bool {
+        true
+    }
+
     /// Lee teclas (secuencias VT en UTF-16) y las devuelve como UTF-8.
     pub fn read_input(out: &mut Vec<u8>) -> bool {
         let mut buf = [0u16; 1024];
@@ -265,6 +271,18 @@ mod sys {
         zone: *const u8,
     }
 
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[cfg(target_os = "linux")]
+    type NFds = std::ffi::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type NFds = u32;
+
     extern "C" {
         fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
         fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
@@ -274,6 +292,7 @@ mod sys {
         fn signal(sig: i32, handler: usize) -> usize;
         fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
         fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+        fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
     }
 
     #[cfg(target_os = "linux")]
@@ -315,6 +334,12 @@ mod sys {
     }
     pub fn restore() {
         set(false)
+    }
+
+    /// Espera hasta `ms`milisegundos a que haya entrada. `false` = se acabó el tiempo
+    pub fn wait_input(ms: i32) -> bool {
+        let mut p = PollFd { fd: 0, events: 1, revents: 0 }; // POLLIN
+        unsafe { poll(&mut p, 1, ms) != 0 }
     }
 
     pub fn read_input(out: &mut Vec<u8>) -> bool {
@@ -835,6 +860,7 @@ struct App {
     cmdset: HashSet<String>,
     menu: Option<Menu>,
     drawn_row: usize,
+    drawn_cols: usize,
     pasting: bool,
     last_ok: bool,
     oldpwd: Option<PathBuf>,
@@ -877,6 +903,7 @@ impl App {
             cmdset: HashSet::new(),
             menu: None,
             drawn_row: 0,
+            drawn_cols: 0,
             pasting: false,
             last_ok: true,
             oldpwd: None,
@@ -941,7 +968,14 @@ impl App {
         self.render();
         let mut inb = Vec::with_capacity(4096);
         loop {
-            if !sys::read_input(&mut inb) {
+            if !sys::wait_input(200) {
+                // Sin teclas: ¿han cambiado el tamaño de la terminal? Redibujamos.
+                if sys::term_cols() != self.drawn_cols {
+                    self.render();
+                }
+                continue;
+            }
+            else if !sys::read_input(&mut inb) {
                 break;
             }
             for k in parse_keys(&inb) {
@@ -1121,6 +1155,7 @@ impl App {
 
     fn render(&mut self) {
         let cols = sys::term_cols();
+        self.drawn_cols = cols;
         let mut o = String::from("\x1b[?25l\r");
         if self.drawn_row > 0 {
             o += &format!("\x1b[{}A", self.drawn_row);

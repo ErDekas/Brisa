@@ -4,6 +4,7 @@
 
 use super::{fmt_code, fmt_dur, git_branch, pretty_dir, shell_command, shell_kind, shell_path};
 use super::{App, Builtin, Glyphs, Key, MenuKind, Shell};
+use super::layout::{self, Span};
 use super::theme::{self, current as th};
 use std::ffi::c_void;
 use std::io::Read;
@@ -55,6 +56,15 @@ struct Rect {
     right: i32,
     bottom: i32,
 }
+/// Datos de WM_GETMINMAXINFO (tamaños mínimo y máximo de la ventana).
+#[repr(C)]
+struct MinMaxInfo {
+    reserved: Point,
+    max_size: Point,
+    max_pos: Point,
+    min_track: Point,
+    max_track: Point,
+}
 #[repr(C)]
 struct PaintStruct {
     hdc: H,
@@ -84,6 +94,7 @@ extern "system" {
     fn BeginPaint(h: H, p: *mut PaintStruct) -> H;
     fn EndPaint(h: H, p: *const PaintStruct) -> i32;
     fn GetClientRect(h: H, r: *mut Rect) -> i32;
+    fn GetWindowRect(h: H, r: *mut Rect) -> i32;
     fn LoadCursorW(inst: H, name: *const u16) -> H;
     fn LoadIconW(inst: H, name: *const u16) -> H;
     fn GetKeyState(vk: i32) -> i16;
@@ -127,6 +138,11 @@ extern "system" {
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const SIZE_MINIMIZED: usize = 1;
+/// Tamaño mínimo de la ventana, en celdas.
+const MIN_COLS: i32 = 30;
+const MIN_ROWS: i32 = 6;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -184,6 +200,8 @@ struct State {
     cw: i32,
     chh: i32,
     pad: i32,
+    min_w: i32, // tamaño mínimo de la ventana (con bordes y barra de título)
+    min_h: i32,
     scroll: usize, // filas desde abajo
     surrogate: Option<u16>,
 }
@@ -470,16 +488,16 @@ fn copy_last_output(st: &State) {
 // ───────────────────────── Dibujo ─────────────────────────
 
 struct Row {
-    spans: Vec<(String, u32)>,
+    spans: Vec<Span>,
     bg: Option<u32>,
 }
 
-fn row(spans: Vec<(String, u32)>, bg: Option<u32>) -> Row {
+fn row(spans: Vec<Span>, bg: Option<u32>) -> Row {
     Row { spans, bg }
 }
 
-fn colored(chars: &[(char, &'static str)]) -> Vec<(String, u32)> {
-    let mut v: Vec<(String, u32)> = Vec::new();
+fn colored(chars: &[(char, &'static str)]) -> Vec<Span> {
+    let mut v: Vec<Span> = Vec::new();
     for &(ch, c) in chars {
         let col = ansi(c);
         match v.last_mut() {
@@ -490,7 +508,7 @@ fn colored(chars: &[(char, &'static str)]) -> Vec<(String, u32)> {
     v
 }
 
-fn context_spans(dir: &str, branch: &Option<String>) -> Vec<(String, u32)> {
+fn context_spans(dir: &str, branch: &Option<String>) -> Vec<Span> {
     let mut v = vec![(format!(" {}", dir), th().blue)];
     if let Some(b) = branch {
         v.push((format!("  ({})", b), th().magenta));
@@ -498,82 +516,140 @@ fn context_spans(dir: &str, branch: &Option<String>) -> Vec<(String, u32)> {
     v
 }
 
-/// Construye todas las filas visibles y devuelve también la posición del cursor.
-fn build_rows(st: &State, cols: usize) -> (Vec<Row>, usize, usize) {
-    let g = &st.app.g;
-    let mut rows = Vec::new();
-    for b in &st.blocks {
-        let mut head = context_spans(&b.dir, &b.branch);
-        head.push((format!("   {}", b.time), th().gray));
-        rows.push(row(head, Some(th().block_bg)));
+/// Filas de un texto largo, partido al ancho de la ventana y con un espacio de margen.
+fn text_rows(text: &str, color: u32, cols: usize) -> Vec<Row> {
+    let margin = cols > 2; // con ventanas diminutas no hay sitio para el margen
+    layout::wrap(&[(text.to_string(), color)], cols.saturating_sub(margin as usize).max(1))
+        .into_iter()
+        .map(|mut r| {
+            if margin {
+                r.insert(0, (" ".to_string(), color));
+            }
+            row(r, None)
+        })
+        .collect()
+}
+
+/// Filas de un bloque, construidas de abajo arriba y solo hasta tener `need`
+/// (así un historial enorme no frena el redibujado). `true` = se incluyó entero.
+fn block_rows(b: &Block, g: &Glyphs, cols: usize, need: usize) -> (Vec<Row>, bool) {
+    let mut up: Vec<Row> = Vec::new(); // de abajo arriba
+    up.push(row(vec![], None));
+    let status = match b.code {
+        None => vec![(" ● ejecutando…  (Ctrl+C para detener)".to_string(), th().gray)],
+        Some(0) => vec![(format!(" {}", g.ok), th().green), (format!(" {}", fmt_dur(b.dur)), th().gray)],
+        Some(c) => vec![
+            (format!(" {} {}", g.err, fmt_code(c)), th().red),
+            (format!(" · {}", fmt_dur(b.dur)), th().gray),
+        ],
+    };
+    up.push(row(layout::clip(&status, cols), None));
+    if let Some(n) = &b.note {
+        up.extend(text_rows(n, th().red, cols).into_iter().rev());
+    }
+    let mut complete = true;
+    for l in b.lines.iter().rev() {
+        if up.len() >= need {
+            complete = false;
+            break;
+        }
+        up.extend(text_rows(l, th().fg, cols).into_iter().rev());
+    }
+    if complete {
         let mut cmd = vec![(format!(" {} ", g.prompt), th().magenta)];
         cmd.extend(colored(&b.cmd));
-        rows.push(row(cmd, Some(th().block_bg)));
-        for l in &b.lines {
-            let chars: Vec<char> = l.chars().collect();
-            if chars.is_empty() {
-                rows.push(row(vec![], None));
-            }
-            for chunk in chars.chunks(cols.saturating_sub(2).max(1)) {
-                rows.push(row(vec![(format!(" {}", chunk.iter().collect::<String>()), th().fg)], None));
-            }
-        }
-        if let Some(n) = &b.note {
-            rows.push(row(vec![(format!(" {}", n), th().red)], None));
-        }
-        rows.push(row(
-            match b.code {
-                None => vec![(" ● ejecutando…  (Ctrl+C para detener)".into(), th().gray)],
-                Some(0) => vec![(format!(" {}", g.ok), th().green), (format!(" {}", fmt_dur(b.dur)), th().gray)],
-                Some(c) => vec![
-                    (format!(" {} {}", g.err, fmt_code(c)), th().red),
-                    (format!(" · {}", fmt_dur(b.dur)), th().gray),
-                ],
-            },
-            None,
-        ));
-        rows.push(row(vec![], None));
+        let cmd_rows = layout::wrap(&cmd, cols);
+        up.extend(cmd_rows.into_iter().rev().map(|r| row(r, Some(th().block_bg))));
+        let mut head = context_spans(&b.dir, &b.branch);
+        head.push((format!("   {}", b.time), th().gray));
+        up.push(row(layout::clip(&head, cols), Some(th().block_bg)));
     }
+    up.reverse();
+    (up, complete)
+}
 
-    // Mientras corre un comando no hay línea de entrada (como en Warp).
-    if st.running.is_some() {
-        return (rows, usize::MAX, 0);
-    }
+struct Built {
+    rows: Vec<Row>,
+    /// Fila y columna del cursor (no hay mientras corre un comando).
+    caret: Option<(usize, usize)>,
+    /// `false` si se omitieron filas antiguas porque no hacían falta.
+    complete: bool,
+}
 
-    // Zona de entrada
+/// Construye las filas para el ancho `cols`; solo las últimas `need` si hay más.
+fn build_rows(st: &State, cols: usize, need: usize) -> Built {
+    let g = &st.app.g;
     let app = &st.app;
-    rows.push(row(context_spans(&app.ctx_dir, &app.ctx_branch), None));
-    let pc = if app.last_ok { th().magenta } else { th().red };
-    let mut input = vec![(format!(" {} ", g.prompt), pc)];
-    let chars: Vec<(char, &'static str)> = app.buf.iter().cloned().zip(app.colors()).collect();
-    input.extend(colored(&chars));
-    if let Some(gh) = app.ghost() {
-        input.push((gh, th().gray));
-    }
-    let caret_row = rows.len();
-    let caret_col = 3 + app.cur;
-    rows.push(row(input, None));
 
-    if let Some(m) = &app.menu {
-        let n = m.items.len();
-        if n == 0 {
-            rows.push(row(vec![("   sin coincidencias".into(), th().gray)], None));
-        } else {
-            let maxv = 8;
-            let sel = m.sel.unwrap_or(0);
-            let top = if sel >= maxv { sel + 1 - maxv } else { 0 };
-            for i in top..n.min(top + maxv) {
-                if m.sel == Some(i) {
-                    rows.push(row(vec![(format!(" {} {}", g.bar, m.items[i]), th().cyan)], Some(th().block_bg)));
-                } else {
-                    rows.push(row(vec![(format!("   {}", m.items[i]), th().fg)], None));
+    // Zona de entrada (abajo del todo). Mientras corre un comando no hay (como en Warp).
+    let mut zone: Vec<Row> = Vec::new();
+    let mut caret_in_zone = None;
+    if st.running.is_none() {
+        zone.push(row(layout::clip(&context_spans(&app.ctx_dir, &app.ctx_branch), cols), None));
+        let pc = if app.last_ok { th().magenta } else { th().red };
+        let mut input = vec![(format!(" {} ", g.prompt), pc)];
+        let prefix = layout::cells(&input);
+        let chars: Vec<(char, &'static str)> = app.buf.iter().cloned().zip(app.colors()).collect();
+        input.extend(colored(&chars));
+        if let Some(gh) = app.ghost() {
+            input.push((gh, th().gray));
+        }
+        // La línea se parte en varias filas: el cursor siempre queda a la vista.
+        let mut lines = layout::wrap(&input, cols);
+        let (r, c) = layout::caret(prefix + app.cur, cols);
+        while lines.len() <= r {
+            lines.push(Vec::new());
+        }
+        caret_in_zone = Some((zone.len() + r, c));
+        zone.extend(lines.into_iter().map(|l| row(l, None)));
+
+        if let Some(m) = &app.menu {
+            let n = m.items.len();
+            if n == 0 {
+                zone.push(row(vec![("   sin coincidencias".into(), th().gray)], None));
+            } else {
+                let maxv = 8;
+                let sel = m.sel.unwrap_or(0);
+                let top = if sel >= maxv { sel + 1 - maxv } else { 0 };
+                for i in top..n.min(top + maxv) {
+                    if m.sel == Some(i) {
+                        let l = [(format!(" {} {}", g.bar, m.items[i]), th().cyan)];
+                        zone.push(row(layout::clip(&l, cols), Some(th().block_bg)));
+                    } else {
+                        let l = [(format!("   {}", m.items[i]), th().fg)];
+                        zone.push(row(layout::clip(&l, cols), None));
+                    }
                 }
+                let label = if m.kind == MenuKind::History { "historial" } else { "completar" };
+                let foot = [(format!("   {} · {} · ↑↓/Tab · Enter · Esc", label, n), th().gray)];
+                zone.push(row(layout::clip(&foot, cols), None));
             }
-            let label = if m.kind == MenuKind::History { "historial" } else { "completar" };
-            rows.push(row(vec![(format!("   {} · {} · ↑↓/Tab · Enter · Esc", label, n), th().gray)], None));
         }
     }
-    (rows, caret_row, caret_col)
+
+    // Bloques: de los más recientes a los más antiguos, hasta tener las filas necesarias.
+    let need_blocks = need.saturating_sub(zone.len());
+    let mut parts: Vec<Vec<Row>> = Vec::new();
+    let mut count = 0;
+    let mut complete = true;
+    for b in st.blocks.iter().rev() {
+        if count >= need_blocks {
+            complete = false;
+            break;
+        }
+        let (r, whole) = block_rows(b, g, cols, need_blocks - count);
+        count += r.len();
+        parts.push(r);
+        if !whole {
+            complete = false;
+            break;
+        }
+    }
+    parts.reverse();
+    let mut rows: Vec<Row> = parts.into_iter().flatten().collect();
+    let caret = caret_in_zone.map(|(r, c)| (rows.len() + r, c));
+    rows.extend(zone);
+    Built { rows, caret, complete }
 }
 
 fn paint(st: &mut State, hwnd: H) {
@@ -596,9 +672,12 @@ fn paint(st: &mut State, hwnd: H) {
 
         let cols = ((w - 2 * st.pad) / st.cw).max(1) as usize;
         let vis = ((h - 2 * st.pad) / st.chh).max(1) as usize;
-        let (rows, caret_row, caret_col) = build_rows(st, cols);
+        let built = build_rows(st, cols, vis + st.scroll);
+        let (rows, caret) = (built.rows, built.caret);
         let total = rows.len();
-        st.scroll = st.scroll.min(total.saturating_sub(vis));
+        if built.complete {
+            st.scroll = st.scroll.min(total.saturating_sub(vis));
+        }
         let first = total.saturating_sub(vis + st.scroll);
         let block_brush = CreateSolidBrush(th().block_bg);
 
@@ -618,7 +697,7 @@ fn paint(st: &mut State, hwnd: H) {
         }
         DeleteObject(block_brush);
 
-        if caret_row >= first && caret_row < first + vis {
+        if let Some((caret_row, caret_col)) = caret.filter(|(r, _)| *r >= first && *r < first + vis) {
             let y = st.pad + (caret_row - first) as i32 * st.chh;
             let x = st.pad + caret_col as i32 * st.cw;
             let cb = CreateSolidBrush(th().fg);
@@ -709,7 +788,16 @@ unsafe extern "system" fn wndproc(hwnd: H, msg: u32, wp: usize, lp: isize) -> is
                 }
                 WM_ERASEBKGND => return 1,
                 WM_SIZE => {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    // Minimizada no hay nada que dibujar.
+                    if wp != SIZE_MINIMIZED {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    true
+                }
+                WM_GETMINMAXINFO => {
+                    // Que no se pueda encoger hasta dejarla inservible.
+                    let mmi = &mut *(lp as *mut MinMaxInfo);
+                    mmi.min_track = Point { x: st.min_w, y: st.min_h };
                     true
                 }
                 WM_APP => {
@@ -862,6 +950,14 @@ pub fn run() {
         SelectObject(dc, old);
         ReleaseDC(hwnd, dc);
 
+        // Tamaño mínimo: marco de la ventana + MIN_COLS x MIN_ROWS celdas.
+        let (mut wr, mut cr) = (Rect { left: 0, top: 0, right: 0, bottom: 0 }, Rect { left: 0, top: 0, right: 0, bottom: 0 });
+        GetWindowRect(hwnd, &mut wr);
+        GetClientRect(hwnd, &mut cr);
+        let frame_w = (wr.right - wr.left) - cr.right;
+        let frame_h = (wr.bottom - wr.top) - cr.bottom;
+        let (cell_w, cell_h, pad) = (sz.cx.max(1), sz.cy.max(1) + scale(4), scale(12));
+
         let mut app = App::new();
         // Glifos que existen en las fuentes de Windows (Cascadia / Consolas)
         app.g = Glyphs { prompt: "›", ok: "●", err: "●", rule: "─", bar: "▌" };
@@ -887,9 +983,11 @@ pub fn run() {
             running: None,
             hwnd: hwnd as isize,
             font: font as isize,
-            cw: sz.cx.max(1),
-            chh: sz.cy.max(1) + scale(4),
-            pad: scale(12),
+            cw: cell_w,
+            chh: cell_h,
+            pad,
+            min_w: frame_w + 2 * pad + MIN_COLS * cell_w,
+            min_h: frame_h + 2 * pad + MIN_ROWS * cell_h,
             scroll: 0,
             surrogate: None,
         });
