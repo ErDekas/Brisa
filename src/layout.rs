@@ -33,7 +33,7 @@ pub fn wrap(spans: &[Span], cols: usize) -> Vec<Vec<Span>> {
     rows
 }
 
-/// Recorta una línea a `cols`celdas, poniendo `...` si se ha cortado.
+/// Recorta una línea a `cols`celdas, poniendo `…` si se ha cortado.
 pub fn clip(spans: &[Span], cols: usize) -> Vec<Span> {
     let cols = cols.max(1);
     if cells(spans) <= cols {
@@ -51,7 +51,7 @@ pub fn clip(spans: &[Span], cols: usize) -> Vec<Span> {
         last_color = *color;
         out.push((part, *color));
     }
-    out.push(("...".to_string(), last_color));
+    out.push(("…".to_string(), last_color));
     out
 }
 
@@ -70,7 +70,7 @@ mod tests {
         (t.to_string(), c)
     }
     fn text(rows: &[Vec<Span>]) -> Vec<String> {
-        rows.iter().map(|r| r.iter().map()(|(t, _)| t.as_str()).collect()).collect()
+        rows.iter().map(|r| r.iter().map(|(t, _)| t.as_str()).collect()).collect()
     }
 
     #[test]
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn clip_pone_elipsis() {
         let c = clip(&[s("abcdef", 1)], 4);
-        assert_eq!(text(&[c]), ["abc"]);
+        assert_eq!(text(&[c]), ["abc…"]);
     }
 
     #[test]
@@ -118,12 +118,12 @@ mod tests {
     #[test]
     fn clip_entre_varios_spans() {
         let c = clip(&[s("ab", 1), s("cdef", 2)], 4);
-        assert_eq!(c, vec![s("ab", 1), s("c", 2), s("...", 2)]);
+        assert_eq!(c, vec![s("ab", 1), s("c", 2), s("…", 2)]);
     }
 
     #[test]
     fn clip_ancho_uno() {
-        assert_eq!(text(&[clip(&[s("abc", 1)], 1)]), ["..."]);
+        assert_eq!(text(&[clip(&[s("abc", 1)], 1)]), ["…"]);
     }
 
     #[test]

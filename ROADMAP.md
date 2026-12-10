@@ -41,9 +41,9 @@ Ya entregado:
 - [&#x1F5F8;] **Archivo de configuración** (`%USERPROFILE%\.brisa\brisa.toml` o `brisa.conf`): tema, fuente, tamaño de fuente, shell por defecto, historial máximo, comportamientos. Sustituye/reduce la dependencia de variables de entorno.
 - [&#x1F5F8;] **Temas integrados**: oscuro (por defecto), claro, y uno inspirado en Warp. Seleccionable desde config y con atajo rápido.
 - [&#x1F5F8;] **Manejo robusto de resize**: la GUI y el modo consola deben redibujar bien al cambiar el tamaño de ventana (aunque Windows Terminal ya lo gestiona, la ventana propia de brisa debe aguantar).
-- [ ] **Corrección de bugs del portapapeles** (`Ctrl+Shift+C`/`Ctrl+V`) y de `paste` en GUI.
-- [ ] **Restauración limpia de la consola** al salir (modes, codepage, cursor) incluso ante panics o `Ctrl+C` abrupto.
-- [ ] **Soporte de emoji y Unicode completo** en la GUI (actualmente puede faltar glifo en Cascadia/Consolas; fallback automático a fuente del sistema).
+- [&#x1F5F8;] **Corrección de bugs del portapapeles** (`Ctrl+Shift+C`/`Ctrl+V`) y de `paste` en GUI.
+- [&#x1F5F8;] **Restauración limpia de la consola** al salir (modes, codepage, cursor) incluso ante panics o `Ctrl+C` abrupto.
+- [&#x1F5F8;] **Soporte de emoji y Unicode completo** en la GUI (actualmente puede faltar glifo en Cascadia/Consolas; fallback automático a fuente del sistema).
 - [ ] **Tests básicos**: tests unitarios de `colors()`, `expand_env()`, `complete_path()`, `git_branch()` y parseo de teclas. CI con `cargo test` y `cargo clippy`.
 
 ### Criterio de "listo para la 1.1"

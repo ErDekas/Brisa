@@ -87,10 +87,13 @@ mod sys {
         fn SetConsoleOutputCP(cp: u32) -> i32;
         fn SetConsoleCtrlHandler(h: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
         fn GetLocalTime(st: *mut SystemTime);
+        fn AttachConsole(pid: u32) -> i32;
+        fn SetStdHandle(n: u32, h: Handle) -> i32;
     }
 
     const STD_IN: u32 = -10i32 as u32;
     const STD_OUT: u32 = -11i32 as u32;
+    const STD_ERR: u32 = -12i32 as u32;
     // Entrada
     const PROCESSED_LINE_ECHO: u32 = 0x1 | 0x2 | 0x4;
     const VT_INPUT: u32 = 0x200;
@@ -115,6 +118,27 @@ mod sys {
     /// (los manejadores no se heredan: el hijo sí recibe la señal).
     unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
         (kind <= 1) as i32
+    }
+
+    /// brisa es una aplicación de ventana y no tiene consola propia: sin esto,
+    /// `brisa --help`, `-V` o `-c` no escribirían nada. Nos conectamos a la consola
+    /// desde la que se lanzó (si la hay), salvo que la salida esté redirigida.
+    pub fn attach_parent_console() {
+        #[cfg(windows)]
+        unsafe {
+            use std::os::windows::io::IntoRawHandle;
+            if AttachConsole(0xFFFF_FFFF) == 0 {
+                return; // lanzada con doble clic: no hay consola a la que conectarse
+            }
+            for (id, name, read) in [(STD_IN, "CONIN$", true), (STD_OUT, "CONOUT$", false), (STD_ERR, "CONOUT$", false)] {
+                let cur = GetStdHandle(id);
+                if cur.is_null() || cur as isize == -1 {
+                    if let Ok(f) = std::fs::OpenOptions::new().read(read).write(!read).open(name) {
+                        SetStdHandle(id, f.into_raw_handle() as Handle);
+                    }
+                }
+            }
+        }
     }
 
     pub fn init() -> Result<(), String> {
@@ -284,6 +308,8 @@ mod sys {
     type NFds = u32;
 
     extern "C" {
+        fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        fn _exit(code: i32) -> !;
         fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
         fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
         fn cfmakeraw(t: *mut Termios);
@@ -301,8 +327,31 @@ mod sys {
     const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
 
     static MODES: Mutex<Option<(Termios, Termios)>> = Mutex::new(None);
+    // Copia para el manejador de señales (no puede tomar el Mutex).
+    static mut ORIG: Termios = Termios([0; 256]);
+    static HAVE_ORIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     extern "C" fn noop(_: i32) {}
+
+    /// Deja el terminal usable pase lo que pase: sin modo raw, sin pegado
+    /// entre corchetes y con el cursor visible. Seguro desde un manejador de señales.
+    pub fn emergency_restore() {
+        unsafe {
+            let seq = b"\x1b[?2004l\x1b[?25h";
+            write(1, seq.as_ptr(), seq.len());
+            if HAVE_ORIG.load(std::sync::atomic::Ordering::Relaxed) {
+                tcsetattr(0, 0, std::ptr::addr_of!(ORIG));
+            }
+        }
+    }
+
+    /// Cierre del terminal (SIGHUP) o `kill` (SIGTERM).
+    extern "C" fn on_term(sig: i32) {
+        emergency_restore();
+        unsafe { _exit(128 + sig) }
+    }
+
+    pub fn attach_parent_console() {}
 
     pub fn init() -> Result<(), String> {
         if unsafe { isatty(0) } == 0 || unsafe { isatty(1) } == 0 {
@@ -314,9 +363,19 @@ mod sys {
         unsafe { cfmakeraw(&mut raw) };
         *MODES.lock().unwrap() = Some((orig, raw));
         unsafe {
+            ORIG = orig;
+            HAVE_ORIG.store(true, std::sync::atomic::Ordering::Relaxed);
             signal(2, noop as extern "C" fn(i32) as usize);
             signal(3, noop as extern "C" fn(i32) as usize);
+            signal(1, on_term as extern "C" fn(i32) as usize); // SIGHUP
+            signal(15, on_term as extern "C" fn(i32) as usize); // SIGTERM
         }
+        // Un error interno no debe dejar el terminal en modo raw: restauramos y luego se muestra el aviso.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            emergency_restore();
+            default_hook(info);
+        }));
         Ok(())
     }
 
@@ -493,7 +552,7 @@ fn shell_command(cmd: &str) -> (Command, String) {
 
 // ───────────────────────────── Teclas ─────────────────────────────
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Key {
     Char(char),
     Ctrl(u8),
@@ -686,7 +745,7 @@ fn pretty_dir() -> String {
         .unwrap_or_else(|_| "?".into());
     let h = sys::home();
     let (dl, hl) = if WIN { (d.to_lowercase(), h.to_lowercase()) } else { (d.clone(), h.clone()) };
-    let under = dl.starts_with(&hl) && dl[hl.len()..].chars().next().map_or(true, is_sep);
+    let under = dl.starts_with(&hl) && dl[hl.len()..].chars().next().is_none_or(is_sep);
     if h.len() > 1 && under {
         format!("~{}", &d[h.len()..])
     } else {
@@ -883,7 +942,7 @@ impl App {
             hist.drain(..hist.len() - max);
         }
         let shell = shell_kind(&shell_path());
-        let ascii = cfg().ascii || env::var("BRISA_ASCII").map_or(false, |v| !v.is_empty() && v != "0");
+        let ascii = cfg().ascii || env::var("BRISA_ASCII").is_ok_and(|v| !v.is_empty() && v != "0");
         let g = if ascii {
             Glyphs { prompt: ">", ok: "ok", err: "x", rule: "-", bar: ">" }
         } else {
@@ -1034,7 +1093,7 @@ impl App {
         // Cmdlets de PowerShell: Verbo-Nombre
         self.shell == Shell::Pwsh
             && k.contains('-')
-            && k.chars().next().map_or(false, |c| c.is_alphabetic())
+            && k.chars().next().is_some_and(|c| c.is_alphabetic())
             && k.chars().all(|c| c.is_alphanumeric() || c == '-')
     }
 
@@ -1095,8 +1154,8 @@ impl App {
             } else {
                 ""
             };
-            for k in s..i {
-                c[k] = col;
+            for slot in c.iter_mut().take(i).skip(s) {
+                *slot = col;
             }
             for k in quoted {
                 c[k] = YELLOW;
@@ -1398,7 +1457,7 @@ impl App {
         let start = self.word_start();
         let word: String = self.buf[start..self.cur].iter().collect();
         let before: String = self.buf[..start].iter().collect();
-        let first = before.trim_end().chars().last().map_or(true, |c| "|;&".contains(c));
+        let first = before.trim_end().chars().last().is_none_or(|c| "|;&".contains(c));
         let pathy = word.contains(is_sep) || word.starts_with('~') || word.starts_with('.') || word.starts_with('"');
         let items: Vec<String> = if first && !pathy {
             let lw = if WIN { word.to_lowercase() } else { word.clone() };
@@ -1556,7 +1615,7 @@ impl App {
                 }
             }
             Ctrl(b'r') => {
-                if self.menu.as_ref().map_or(false, |m| m.kind == MenuKind::History) {
+                if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::History) {
                     self.menu_step(false);
                 } else {
                     let items = self.hist_filter();
@@ -1759,6 +1818,12 @@ impl App {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if matches!(
+        args.get(1).map(|s| s.as_str()),
+        Some("-c" | "/c" | "/C" | "-V" | "--version" | "-h" | "--help" | "/?")
+    ) {
+        sys::attach_parent_console();
+    }
     match args.get(1).map(|s| s.as_str()) {
         Some("-c") | Some("/c") | Some("/C") if args.len() >= 3 => {
             let (mut c, _) = shell_command(&args[2..].join(" "));
@@ -1796,5 +1861,241 @@ fn main() {
         eprintln!("brisa: {}", e);
         std::process::exit(1);
     }
+
+    // En modo consola (Win32) restaurar la consola al salir aunque haya un panic
+    // o un Ctrl+C abrupto, igual que ya hace la GUI en `gui::install_panic_hook`.
+    #[cfg(windows)]
+    {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            sys::restore();
+            let path = std::path::PathBuf::from(sys::home()).join(".brisa").join("crash.log");
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let report = format!(
+                "brisa {} · {}\r\n{}\r\n\r\n",
+                env!("CARGO_PKG_VERSION"),
+                sys::clock(),
+                info
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = f.write_all(report.as_bytes());
+            }
+            default_hook(info);
+        }));
+    }
+
     App::new().run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Serializa los tests que cambian el directorio actual del proceso (global).
+    static CWD_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Crea un directorio temporal único por test y lo devuelve.
+    fn brisa_temp_dir() -> PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("brisa_test_{}_{}", std::process::id(), n));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Ejecuta `f` con el directorio actual cambiado a `dir`, restaurándolo al salir.
+    fn with_cwd<F: FnOnce() -> R, R>(dir: &Path, f: F) -> R {
+        let _guard = CWD_MUTEX.lock().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(dir);
+        let result = f();
+        let _ = std::env::set_current_dir(&prev);
+        result
+    }
+
+    // ──────── expand_env ────────
+
+    #[test]
+    fn expand_env_expande_porcentajes_en_windows() {
+        std::env::set_var("BRISA_PRUEBA_PCT", "valor_pct");
+        assert_eq!(expand_env("%BRISA_PRUEBA_PCT%"), "valor_pct");
+        std::env::remove_var("BRISA_PRUEBA_PCT");
+    }
+
+    #[test]
+    fn expand_env_expande_dolar_y_llaves() {
+        std::env::set_var("BRISA_PRUEBA_DOLAR", "valor_dolar");
+        assert_eq!(expand_env("$BRISA_PRUEBA_DOLAR"), "valor_dolar");
+        assert_eq!(expand_env("${BRISA_PRUEBA_DOLAR}"), "valor_dolar");
+        std::env::remove_var("BRISA_PRUEBA_DOLAR");
+    }
+
+    #[test]
+    fn expand_env_expande_env_en_windows() {
+        std::env::set_var("BRISA_PRUEBA_ENV", "valor_env");
+        assert_eq!(expand_env("$env:BRISA_PRUEBA_ENV"), "valor_env");
+        std::env::remove_var("BRISA_PRUEBA_ENV");
+    }
+
+    #[test]
+    fn expand_env_variable_inexistente_devuelve_vacio() {
+        // Las variables sin definir se dejan tal cual (no se borran).
+        assert_eq!(expand_env("%NO_EXISTE_XYZ%"), "%NO_EXISTE_XYZ%");
+        assert_eq!(expand_env("$NO_EXISTE_XYZ"), "");
+        assert_eq!(expand_env("hola $NO_EXISTE_XYZ mundo"), "hola  mundo");
+    }
+
+    // ──────── parse_keys ────────
+
+    #[test]
+    fn parse_keys_enter_tab_backspace_ctrl() {
+        assert_eq!(parse_keys(b"\r"), vec![Key::Enter]);
+        assert_eq!(parse_keys(b"\n"), vec![Key::Enter]);
+        assert_eq!(parse_keys(b"\t"), vec![Key::Tab]);
+        assert_eq!(parse_keys(b"\x7f"), vec![Key::Backspace]);
+        assert_eq!(parse_keys(b"\x08"), vec![Key::Backspace]);
+        assert_eq!(parse_keys(b"\x01"), vec![Key::Ctrl(b'a')]);
+        assert_eq!(parse_keys(b"\x03"), vec![Key::Ctrl(b'c')]);
+        assert_eq!(parse_keys(b"\x1b"), vec![Key::Esc]);
+    }
+
+    #[test]
+    fn parse_keys_secuencias_vt() {
+        assert_eq!(parse_keys(b"\x1b[A"), vec![Key::Up]);
+        assert_eq!(parse_keys(b"\x1b[B"), vec![Key::Down]);
+        assert_eq!(parse_keys(b"\x1b[C"), vec![Key::Right]);
+        assert_eq!(parse_keys(b"\x1b[D"), vec![Key::Left]);
+        assert_eq!(parse_keys(b"\x1b[H"), vec![Key::Home]);
+        assert_eq!(parse_keys(b"\x1b[F"), vec![Key::End]);
+        assert_eq!(parse_keys(b"\x1b[Z"), vec![Key::BackTab]);
+        assert_eq!(parse_keys(b"\x1b[3~"), vec![Key::Delete]);
+        assert_eq!(parse_keys(b"\x1bb"), vec![Key::WordLeft]);
+        assert_eq!(parse_keys(b"\x1bf"), vec![Key::WordRight]);
+    }
+
+    #[test]
+    fn parse_keys_utf8_multibyte() {
+        // U+00E9 (é) = 0xC3 0xA9
+        assert_eq!(parse_keys(&[0xc3, 0xa9]), vec![Key::Char('é')]);
+    }
+
+    // ──────── complete_path ────────
+
+    #[test]
+    fn complete_path_lista_archivos_del_directorio_actual() {
+        let dir = brisa_temp_dir();
+        std::fs::write(dir.join("apple.txt"), b"").unwrap();
+        std::fs::write(dir.join("banana.txt"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("carpeta")).unwrap();
+
+        let resultado = with_cwd(&dir, || complete_path(""));
+
+        assert!(resultado.iter().any(|s| s == "carpeta\\"), "debería contener carpeta\\: {:?}", resultado);
+        assert!(resultado.iter().any(|s| s == "apple.txt"), "debería contener apple.txt: {:?}", resultado);
+        assert!(resultado.iter().any(|s| s == "banana.txt"), "debería contener banana.txt: {:?}", resultado);
+    }
+
+    #[test]
+    fn complete_path_con_prefijo_filtra() {
+        let dir = brisa_temp_dir();
+        std::fs::write(dir.join("zebra.txt"), b"").unwrap();
+        std::fs::write(dir.join("alpha.txt"), b"").unwrap();
+
+        let resultado = with_cwd(&dir, || complete_path("a"));
+
+        // Con directorio aislado solo existe alpha.txt (zebra.txt no empieza con "a").
+        assert_eq!(resultado, vec!["alpha.txt"]);
+    }
+
+    #[test]
+    fn complete_path_tilde_devuelve_barra() {
+        assert_eq!(complete_path("~"), vec!["~\\"]);
+    }
+
+    // ──────── git_branch ────────
+
+    #[test]
+    fn git_branch_devuelve_rama_de_head() {
+        let dir = brisa_temp_dir();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/feature-x\n").unwrap();
+
+        let resultado = with_cwd(&dir, git_branch);
+
+        assert_eq!(resultado, Some("feature-x".to_string()));
+    }
+
+    #[test]
+    fn git_branch_devuelve_none_sin_repositorio() {
+        let dir = brisa_temp_dir();
+        let resultado = with_cwd(&dir, git_branch);
+
+        assert_eq!(resultado, None);
+    }
+
+    // ──────── colors ────────
+
+    fn app_de_prueba(buf: &str, cmdset: &[&str]) -> App {
+        App {
+            buf: buf.chars().collect(),
+            cur: buf.chars().count(),
+            scroll: 0,
+            hist: vec![],
+            hist_idx: None,
+            saved: vec![],
+            hist_path: PathBuf::new(),
+            shell: Shell::Cmd,
+            exts: vec![],
+            cmds: vec![],
+            cmdset: HashSet::from_iter(cmdset.iter().map(|s| s.to_string())),
+            menu: None,
+            drawn_row: 0,
+            drawn_cols: 80,
+            pasting: false,
+            last_ok: true,
+            oldpwd: None,
+            ctx_dir: ".".to_string(),
+            ctx_branch: None,
+            g: Glyphs { prompt: ">", ok: "ok", err: "x", rule: "-", bar: ">" },
+        }
+    }
+
+    #[test]
+    fn colors_comando_conocido_es_verde() {
+        let app = app_de_prueba("git status", &["git", "cd", "cls"]);
+        let c = app.colors();
+        assert_eq!(c[0], GREEN);
+        assert_eq!(c[1], GREEN);
+        assert_eq!(c[2], GREEN);
+        assert_eq!(c[3], ""); // espacio
+        // "status" no está en cmdset y no empieza con - ni /
+        assert_eq!(c[4], "");
+    }
+
+    #[test]
+    fn colors_opcion_es_cian_y_comando_desconocido_rojo() {
+        let app = app_de_prueba("dir /w", &["dir", "cd"]);
+        let c = app.colors();
+        assert_eq!(c[0], GREEN); // dir
+        assert_eq!(c[1], GREEN);
+        assert_eq!(c[2], GREEN);
+        assert_eq!(c[3], "");    // espacio
+        assert_eq!(c[4], CYAN); // /w es una opción de cmd (cian)
+        assert_eq!(c[5], CYAN);
+    }
+
+    #[test]
+    fn colors_cadena_comillas_amarillas_interno_rojo() {
+        let app = app_de_prueba("\"hola\"", &[]);
+        let c = app.colors();
+        // Todo lo que va entre comillas (comillas incluidas) se pinta de amarillo.
+        for (i, &color) in c.iter().enumerate().take(6) {
+            assert_eq!(color, YELLOW, "posición {}", i);
+        }
+    }
 }

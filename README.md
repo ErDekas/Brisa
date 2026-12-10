@@ -61,6 +61,12 @@ Abre una ventana nueva después de `setx`. Ten en cuenta que PowerShell tarda un
 | `Ctrl+A` / `Ctrl+E` | inicio / fin de línea |
 | `Ctrl+W`, `Ctrl+U`, `Ctrl+K` | borrar palabra / hasta el inicio / hasta el final |
 | `Ctrl+L` | limpiar pantalla |
+| Ratón: arrastrar | seleccionar texto (también fuera de la ventana: se desplaza solo) |
+| Doble clic | seleccionar una palabra |
+| `Ctrl+C` con texto seleccionado | copiarlo (sin selección, interrumpe el comando) |
+| `Ctrl+Shift+C`, `Ctrl+Insert` | copiar la selección o, si no hay, la salida del último bloque |
+| `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert` | pegar |
+| Clic derecho | copiar la selección o, si no hay, pegar |
 | `Ctrl+C` | cancelar la línea o interrumpir el comando |
 | `Ctrl+D` | salir (con la línea vacía) |
 
@@ -86,3 +92,7 @@ setx BRISA_ASCII 1
 
 - No carga perfiles ni alias de tu shell (`$PROFILE`, `doskey`), porque cada comando se lanza con `-NoProfile` o `/D` para que arranque rápido.
 - Las funciones y variables definidas dentro de un comando no pasan al siguiente, salvo las de la sección anterior.
+
+## Si brisa se cierra sola
+
+Si ocurre un error interno, brisa muestra un aviso y guarda los detalles en `%USERPROFILE%\.brisa\crash.log`. Adjúntalo si reportas el problema.
