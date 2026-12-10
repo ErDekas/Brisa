@@ -44,7 +44,7 @@ Ya entregado:
 - [&#x1F5F8;] **Corrección de bugs del portapapeles** (`Ctrl+Shift+C`/`Ctrl+V`) y de `paste` en GUI.
 - [&#x1F5F8;] **Restauración limpia de la consola** al salir (modes, codepage, cursor) incluso ante panics o `Ctrl+C` abrupto.
 - [&#x1F5F8;] **Soporte de emoji y Unicode completo** en la GUI (actualmente puede faltar glifo en Cascadia/Consolas; fallback automático a fuente del sistema).
-- [ ] **Tests básicos**: tests unitarios de `colors()`, `expand_env()`, `complete_path()`, `git_branch()` y parseo de teclas. CI con `cargo test` y `cargo clippy`.
+- [&#x1F5F8;] **Tests básicos**: tests unitarios de `colors()`, `expand_env()`, `complete_path()`, `git_branch()` y parseo de teclas. CI con `cargo test` y `cargo clippy`.
 
 ### Criterio de "listo para la 1.1"
 > Puedo usar brisa como mi terminal principal en Windows durante una semana sin encontrar bugs que bloqueen el trabajo.
