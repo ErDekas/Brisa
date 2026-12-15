@@ -5,7 +5,7 @@
 //! Plataforma principal: Windows 10 (1809+) / Windows 11, en Windows Terminal
 //! o la consola clásica. También compila en Linux y macOS.
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const WIN: bool = cfg!(any(windows, brisa_check_win));
 const SEP: char = if WIN { '\\' } else { '/' };
 
+mod alias;
 mod config;
 mod layout;
 mod theme;
@@ -477,7 +478,7 @@ const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 const GRAY: &str = "\x1b[90m";
 
-const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history", "config", "theme", "tema"];
+const BUILTINS: &[&str] = &["cd", "chdir", "exit", "quit", "clear", "cls", "export", "unset", "history", "config", "theme", "tema", "alias", "unalias"];
 const CMD_BUILTINS: &[&str] = &[
     "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
     "endlocal", "erase", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move", "path",
@@ -916,6 +917,7 @@ struct App {
     shell: Shell,
     exts: Vec<String>,
     cmds: Vec<String>,
+    aliases: BTreeMap<String, String>,
     cmdset: HashSet<String>,
     menu: Option<Menu>,
     drawn_row: usize,
@@ -959,6 +961,7 @@ impl App {
             shell,
             exts: Vec::new(),
             cmds: Vec::new(),
+            aliases: cfg().aliases.iter().cloned().collect(),
             cmdset: HashSet::new(),
             menu: None,
             drawn_row: 0,
@@ -1076,7 +1079,90 @@ impl App {
 
     // ── resaltado ──
 
+    // ── alias ──
+
+    /// Plantilla del alias `word` (sin distinguir mayúsculas en Windows).
+    fn find_alias(&self, word: &str) -> Option<&String> {
+        if let Some(v) = self.aliases.get(word) {
+            return Some(v);
+        }
+        if WIN {
+            return self.aliases.iter().find(|(k, _)| k.eq_ignore_ascii_case(word)).map(|(_, v)| v);
+        }
+        None
+    }
+
+    /// La línea con los alias expandidos (la que se ejecuta de verdad).
+    fn expand_alias(&self, line: &str) -> String {
+        if self.aliases.is_empty() {
+            return line.to_string();
+        }
+        alias::expand(line, &|w| self.find_alias(w).cloned())
+    }
+
+    /// `alias` (lista), `alias nombre` (muestra) y `alias nombre=valor` (crea o cambia).
+    fn alias_cmd(&mut self, rest: &str) -> Builtin {
+        if rest.is_empty() {
+            if self.aliases.is_empty() {
+                return Builtin::Done(0, None, "No hay alias. Crea uno con `alias ll=dir /w`.\n".to_string());
+            }
+            let mut o = String::new();
+            for (k, v) in &self.aliases {
+                o += &format!("{} = {}\n", k, v);
+            }
+            return Builtin::Done(0, None, o);
+        }
+        let Some((name, value)) = rest.split_once('=') else {
+            return match self.find_alias(rest) {
+                Some(v) => Builtin::Done(0, None, format!("{} = {}\n", rest, v)),
+                None => Builtin::Done(1, Some(format!("alias: no existe `{}`", rest)), String::new()),
+            };
+        };
+        let name = name.trim();
+        let value = alias::strip_quotes(value.trim());
+        if !alias::valid_name(name) {
+            return Builtin::Done(1, Some(format!("alias: nombre no válido `{}`", name)), String::new());
+        }
+        if value.trim().is_empty() {
+            return Builtin::Done(1, Some("alias: falta el comando(alias ll=dir /w)".to_string()), String::new());
+        }
+        // En Windows `LL` y `ll` son el mismo alias: nos quedamos con una sol etrada.
+        let old: Vec<String> = self.aliases.keys().filter(|k| alias::same(k, name)).cloned().collect();
+        for k in old {
+            self.aliases.remove(&k);
+        }
+        self.aliases.insert(name.to_string(), value.to_string());
+        let note = config::set_alias(name, value).err().map(|e| format!("no se pudo guardar en brisa.toml: {}", e));
+        Builtin:: Done(0, note, String::new())
+    }
+
+    /// `unalias nombre...`: borra de memoria y de brisa.toml.
+    fn unalias_cmd(&mut self, rest: &str) -> Builtin {
+        if rest.is_empty() {
+            return Builtin::Done(1, Some("uso: unalias nombre".to_string()), String::new());
+        }
+        let (mut code, mut notes) = (9, Vec::new());
+        for name in rest.split_whitespace() {
+            let old: Vec<String> = self.aliases.keys().filter(|k| alias::same(k, name)).cloned().collect();
+            if old.is_empty() {
+                notes.push(format!("unalias: no existe `{}`", name));
+                code = 1;
+                continue;
+            }
+            for k in old {
+                self.aliases.remove(&k);
+                if let Err(e) = config::remove_alias(&k) {
+                    notes.push(format!("no se pudo guardar en brisa.toml: {}", e));
+                }
+            }
+        }
+        Builtin::Done(code, if notes.is_empty() { None } else { Some(notes.join("; ")) }, String::new())
+    }
+
     fn is_cmd(&self, w: &str) -> bool {
+        if self.find_alias(w).is_some() {
+            return true;
+        }
         let w = unquote(w);
         let pathy = w.contains('/') || (WIN && (w.contains('\\') || w.contains(':')));
         if pathy {
@@ -1170,13 +1256,13 @@ impl App {
     fn paint(&self, cols: &[&str], from: usize, to: usize) -> String {
         let mut o = String::new();
         let mut last = "";
-        for i in from..to {
-            if cols[i] != last {
+        for (col, ch) in cols[from..to].iter().zip(&self.buf[from..to]){
+            if *col != last {
                 o += R;
-                o += cols[i];
-                last = cols[i];
+                o += col;
+                last = col;
             }
-            o.push(self.buf[i]);
+            o.push(*ch);
         }
         o += R;
         o
@@ -1462,6 +1548,9 @@ impl App {
         let items: Vec<String> = if first && !pathy {
             let lw = if WIN { word.to_lowercase() } else { word.clone() };
             let mut v: Vec<String> = self.cmds.iter().filter(|c| c.starts_with(&lw)).cloned().collect();
+            v.extend(self.aliases.keys().filter(|k| k.to_lowercase().starts_with(&lw)).cloned());
+            v.sort();
+            v.dedup();
             if !word.is_empty() {
                 v.extend(complete_path(&word).into_iter().filter(|p| p.ends_with(is_sep)));
             }
@@ -1647,6 +1736,7 @@ impl App {
         out(&o);
 
         self.push_hist(&trimmed);
+        let to_run = self.expand_alias(&trimmed); // lo escrito va al historial; esto es lo que se ejecuta
         self.buf.clear();
         self.cur = 0;
         self.scroll = 0;
@@ -1664,7 +1754,7 @@ impl App {
                 out(&text.replace('\n', "\r\n"));
                 (c, n)
             }
-            None => self.spawn(&trimmed),
+            None => self.spawn(&to_run),
         };
 
         // Si la salida no terminó en salto de línea, la marcamos con '%'.
@@ -1691,12 +1781,18 @@ impl App {
         
     /// Comandos internos (cd, set, cls, exit…). `None` = no es interno.
     fn run_builtin(&mut self, trimmed: &str) -> Option<Builtin> {
-        if trimmed.contains(|c| "|;&<>`".contains(c)) {
-            return None;
-        }
         let first = trimmed.split_whitespace().next().unwrap_or("");
         let rest = trimmed[first.len()..].trim();
         let lfirst = first.to_lowercase();
+        if lfirst == "alias" {
+            return Some(self.alias_cmd(rest));
+        }
+        if lfirst == "unalias" {
+            return Some(self.unalias_cmd(rest));
+        }
+        if trimmed.contains(|c| "|;&<>`".contains(c)) {
+            return None;
+        }
         let done = |(c, n): (i32, Option<String>)| Some(Builtin::Done(c, n, String::new()));
         if lfirst == "exit" || lfirst == "quit" {
             Some(Builtin::Exit)
@@ -2052,6 +2148,7 @@ mod tests {
             shell: Shell::Cmd,
             exts: vec![],
             cmds: vec![],
+            aliases: BTreeMap::new(),
             cmdset: HashSet::from_iter(cmdset.iter().map(|s| s.to_string())),
             menu: None,
             drawn_row: 0,
@@ -2063,6 +2160,73 @@ mod tests {
             ctx_branch: None,
             g: Glyphs { prompt: ">", ok: "ok", err: "x", rule: "-", bar: ">" },
         }
+    }
+
+    /// Ejecuta `f` con HOME/USERPROFILE apuntando a una carpeta temporal (no toca tu brisa.toml).
+    fn con_home_temporal(f: impl FnOnce()) {
+        let _g = CWD_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = env::temp_dir().join(format!("brisa_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (h, u) = (env::var_os("HOME"), env::var_os("USERPROFILE"));
+        env::set_var("HOME", &dir);
+        env::set_var("USERPROFILE", &dir);
+        f();
+        for (k, v) in [("HOME", h), ("USERPROFILE", u)] {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_crear_listar_y_borrar() {
+        con_home_temporal(|| {
+            let mut a = app_de_prueba("", &[]);
+            let texto = |b: Builtin| match b {
+                Builtin::Done(c, n, t) => (c, n, t),
+                _ => panic!("se esperaba Done"),
+            };
+            assert!(texto(a.alias_cmd("")).2.contains("No hay alias"));
+            // el valor puede llevar && y comillas envolventes
+            assert_eq!(texto(a.alias_cmd("mkcd=\"mkdir $1 && cd $1\"")).0, 0);
+            assert_eq!(texto(a.alias_cmd("ll=ls -la")).0, 0);
+            assert_eq!(a.expand_alias("mkcd foo"), "mkdir foo && cd foo");
+            assert_eq!(a.expand_alias("ll src"), "ls -la src");
+            assert!(texto(a.alias_cmd("")).2.starts_with("ll = ls -la\nmkcd"));
+            assert_eq!(texto(a.alias_cmd("ll")).2, "ll = ls -la\n");
+            assert_eq!(texto(a.alias_cmd("nada")).0, 1);
+            assert_eq!(texto(a.alias_cmd("a b=x")).0, 1);
+            assert_eq!(texto(a.alias_cmd("x=")).0, 1);
+            assert_eq!(texto(a.alias_cmd("alias=x")).0, 1);
+            // se guardó en el archivo
+            let c = config::load();
+            assert_eq!(c.aliases.len(), 2, "{:?}", c.warnings);
+            // y se borra
+            assert_eq!(texto(a.unalias_cmd("ll")).0, 0);
+            assert_eq!(texto(a.unalias_cmd("ll")).0, 1);
+            assert_eq!(a.expand_alias("ll src"), "ll src");
+            assert_eq!(config::load().aliases.len(), 1);
+        });
+    }
+
+    #[test]
+    fn run_builtin_acepta_alias_con_operadores() {
+        con_home_temporal(|| {
+            let mut a = app_de_prueba("", &[]);
+            assert!(matches!(a.run_builtin("alias mkcd=mkdir $1 && cd $1"), Some(Builtin::Done(0, _, _))));
+            assert!(a.run_builtin("echo hola && echo adios").is_none()); // lo demás sigue yendo al shell
+        });
+    }
+
+    #[test]
+    fn alias_se_reconoce_como_comando_y_se_completa() {
+        let mut a = app_de_prueba("", &[]);
+        a.aliases.insert("gs".into(), "git status".into());
+        assert!(a.is_cmd("gs"));
+        assert!(!a.is_cmd("gx_no_existe"));
     }
 
     #[test]

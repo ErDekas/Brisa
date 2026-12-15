@@ -441,7 +441,7 @@ fn submit(st: &mut State) {
         return;
     }
     app.push_hist(&trimmed);
-
+    let to_run = st.app.expand_alias(&trimmed);
     let id = st.next_id;
     st.next_id += 1;
     let mut b = Block {
@@ -456,7 +456,7 @@ fn submit(st: &mut State) {
         start: Instant::now(),
         dur: Duration::ZERO,
     };
-    match st.app.run_builtin(&trimmed) {
+    match st.app.run_builtin(&to_run) {
         Some(Builtin::Exit) => unsafe {
             PostMessageW(st.hwnd as H, WM_CLOSE, 0, 0);
         },
@@ -473,7 +473,7 @@ fn submit(st: &mut State) {
         }
         None => {
             st.blocks.push(b);
-            start(st, &trimmed, id);
+            start(st, &to_run, id);
         }
     }
 }

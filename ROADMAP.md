@@ -56,7 +56,7 @@ Ya entregado:
 **Objetivo:** reducir la escritura repetitiva y recuperar lo que se pierde al no cargar perfiles de shell.
 
 ### Características
-- [ ] **Alias y funciones persistentes**: `alias ll=ls -la` guardados en el archivo de config. Brisa los expande antes de ejecutar (en cmd y PowerShell, donde no hay doskey/$PROFILE).
+- [&#x1F5F8;] **Alias y funciones persistentes**: `alias ll=ls -la` guardados en el archivo de config. Brisa los expande antes de ejecutar (en cmd y PowerShell, donde no hay doskey/$PROFILE).
 - [ ] **Historial compartido entre sesiones**: ya se guarda en archivo; añadir límite configurable y deduplicación inteligente.
 - [ ] **Búsqueda avanzada en historial**: `Ctrl+R` con vista previa, navegación por fecha y por directorio (ver en qué carpeta ejecuté `npm install`).
 - [ ] **Completado de argumentos de comandos comunes** ("command prediction"): `git ` → sugiere `commit`, `push`, `status`; `cargo ` → `build`, `run`, `test`. Tabla interna de los 30–50 comandos más usados en Windows.

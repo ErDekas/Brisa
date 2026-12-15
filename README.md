@@ -17,6 +17,7 @@ cargo build --release
 ```
 
 El `.exe` queda en `target\release\brisa.exe`. Puedes copiarlo a cualquier carpeta del PATH.
+El icono es `assets/brisa.ico`; se incrusta en el `.exe` al compilar en Windows (`build.rs` + `winresource`).
 
 > El ejecutable usa `vcruntime140.dll`, que casi todos los Windows tienen. Si quieres un `.exe` totalmente independiente a cambio de algo más de tamaño, compílalo así:
 > `$env:RUSTFLAGS="-C target-feature=+crt-static"; cargo build --release`
@@ -79,6 +80,30 @@ Cada comando se ejecuta en un proceso aparte, así que brisa gestiona estos coma
 - `cls` / `clear`, `history`, `exit`
 
 Las variables `%VAR%`, `$env:VAR` y `$VAR` se expanden en `cd`.
+
+## Alias y funciones
+
+```text
+alias ll=dir /w                crea (o cambia) un alias y lo guarda en brisa.toml
+alias mkcd=mkdir $1 && cd $1   una "función": $1…$9 son los argumentos, $* todos
+alias                          lista los alias
+alias ll                       muestra uno
+unalias ll                     lo borra (también del archivo)
+```
+
+Se expanden antes de ejecutar, tanto en cmd como en PowerShell, y también el comando que va
+tras `|`, `;` o `&&`. Si no usas `$1`…, los argumentos que escribas se añaden al final
+(`ll src` → `dir /w src`). Un alias puede llamar a un comando con su mismo nombre
+(`ls=ls --color`). En el historial queda lo que escribiste, no la expansión.
+
+También puedes escribirlos a mano en `brisa.toml`:
+
+```toml
+[alias]
+ll = "dir /w"
+gs = "git status -sb"
+mkcd = "mkdir $1 && cd $1"
+```
 
 ## Si ves cuadraditos en lugar de símbolos
 

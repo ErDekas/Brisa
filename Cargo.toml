@@ -6,6 +6,11 @@ description = "Terminal ligera al estilo Warp: bloques, autocompletado y sugeren
 
 [dependencies]
 
+# Solo se usa al compilar en Windows, para incrustar el icono en el .exe.
+# No añade nada al programa final.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 opt-level = "z"
 lto = true
