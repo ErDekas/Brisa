@@ -1,0 +1,12 @@
+cargo:rerun-if-changed=assets/brisa.ico
+Selected RC path: 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe'
+RC Output:
+Microsoft (R) Windows (R) Resource Compiler Version 10.0.10011.16384
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+------
+RC Error:
+
+------
+cargo:rustc-link-arg=C:\Users\pable\Documents\brisa\target\release\build\brisa/73ba6a2722db1f02\out\main_res.res
